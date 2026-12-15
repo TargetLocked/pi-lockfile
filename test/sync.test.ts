@@ -141,7 +141,7 @@ describe("sync", () => {
 		assert.deepEqual(s.packages, [{ source: `git:${HOST}/acme/pi-tools@${toolsV1}`, skills: [] }, `git:${HOST}/me/dev-ext@main`, "./my-dev-ext"]);
 		assert.deepEqual(s.npmCommand, ["npm", "--ignore-scripts"]);
 		assert.deepEqual(r.removed.map((x) => x.source).sort(), [`git:${HOST}/old/thing@v1`, "npm:evil@1.0.0"]);
-		assert.equal(existsSync(join(agentDir, "git", HOST, "old", "thing")), false, "removed checkout deleted");
+		assert.equal(existsSync(join(agentDir, "git", HOST, "old")), false, "removed checkout and its empty parent deleted");
 
 		const tools = join(agentDir, "git", HOST, "acme", "pi-tools");
 		assert.equal(sh("git", ["rev-parse", "HEAD"], tools), toolsV1);

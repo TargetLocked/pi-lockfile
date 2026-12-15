@@ -12,8 +12,8 @@
  * last good state), and the rest of the sync, revocations included, still applies.
  */
 
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { type ClientConfig, loadConfig, loadLists, type LoadListsOptions, stateDirOf } from "./config.ts";
 import { hasMissingDependencies, installDependencies, resolveNpmCommand, uninstallNpmPackage } from "./deps.ts";
 import { freshCheckout, headOf, isDirty, originOf, remoteTip } from "./git.ts";
@@ -172,8 +172,10 @@ async function apply(config: ClientConfig, entries: ListEntry[], report: SyncRep
 		try {
 			if (r.kind === "git") {
 				const [host, ...rest] = r.identity.split("/");
-				const dir = insideRoot(join(agentDir, "git"), host!, ...rest);
+				const gitRoot = join(agentDir, "git");
+				const dir = insideRoot(gitRoot, host!, ...rest);
 				rmSync(dir, { recursive: true, force: true });
+				pruneEmptyParents(dir, gitRoot);
 			} else {
 				await uninstallNpmPackage(agentDir, r.identity, npm);
 			}
@@ -233,6 +235,15 @@ async function ensurePackage(
 		rmSync(staging, { recursive: true, force: true });
 		if (!existsSync(dir) && existsSync(old)) renameSync(old, dir);
 		throw err;
+	}
+}
+
+/** Remove directories left empty between `dir` and `root`, as pi does after a removal. */
+function pruneEmptyParents(dir: string, root: string): void {
+	const stop = resolve(root);
+	for (let p = dirname(resolve(dir)); p !== stop && p.startsWith(stop); p = dirname(p)) {
+		if (readdirSync(p).length > 0) return;
+		rmdirSync(p);
 	}
 }
 
