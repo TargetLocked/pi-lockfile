@@ -1,0 +1,21 @@
+{
+  "lockfileVersion": 1,
+  "note": "Packages every client gets. Each source pins the exact commit that was audited.",
+  "packages": [
+    {
+      "source": "git:github.com/TargetLocked/pi-lockfile@0000000000000000000000000000000000000000",
+      "note": "pi-lockfile itself, so it is updated like everything else"
+    },
+    {
+      "source": "git:github.com/example/pi-tools@1111111111111111111111111111111111111111",
+      "skills": [],
+      "allowBuilds": ["esbuild"],
+      "note": "extensions only; esbuild needs its install script"
+    },
+    {
+      "source": "git:github.com/example/my-dev-extension@main",
+      "unpinned": true,
+      "note": "my own work in progress, follows the branch"
+    }
+  ]
+}

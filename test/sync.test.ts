@@ -1,0 +1,255 @@
+/**
+ * End-to-end sync against throwaway upstream git repos on disk. No network: clones are
+ * redirected to file:// URLs and the one dependency is a local tarball.
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { checkProject } from "../src/project.ts";
+import { readState, sync, type SyncReport } from "../src/sync.ts";
+
+const GIT_ENV = {
+	...process.env,
+	GIT_AUTHOR_NAME: "t",
+	GIT_AUTHOR_EMAIL: "t@example.test",
+	GIT_COMMITTER_NAME: "t",
+	GIT_COMMITTER_EMAIL: "t@example.test",
+	GIT_CONFIG_NOSYSTEM: "1",
+};
+
+function sh(cmd: string, args: string[], cwd?: string): string {
+	return execFileSync(cmd, args, { cwd, env: GIT_ENV, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function commitAll(dir: string, message: string): string {
+	sh("git", ["add", "-A"], dir);
+	sh("git", ["commit", "-q", "-m", message], dir);
+	return sh("git", ["rev-parse", "HEAD"], dir);
+}
+
+const root = mkdtempSync(join(tmpdir(), "pi-lockfile-it-"));
+const upstream = join(root, "upstream");
+const agentDir = join(root, "agent");
+const listPath = join(root, "lists", "default.json");
+const settingsPath = join(agentDir, "settings.json");
+const HOST = "example.test";
+const cloneUrl = (s: { host: string; path: string }) => `file://${join(upstream, s.host, s.path)}`;
+
+let toolsV1 = "";
+let toolsV2 = "";
+let devTip1 = "";
+
+function makeRepo(path: string): string {
+	const dir = join(upstream, HOST, path);
+	mkdirSync(dir, { recursive: true });
+	sh("git", ["init", "-q", "-b", "main", dir]);
+	return dir;
+}
+
+function writeList(packages: unknown[], path = listPath) {
+	mkdirSync(join(path, ".."), { recursive: true });
+	writeFileSync(path, JSON.stringify({ lockfileVersion: 1, packages }, null, 2));
+}
+
+function settings(): Record<string, any> {
+	return JSON.parse(readFileSync(settingsPath, "utf-8"));
+}
+
+async function run(extra: Partial<Parameters<typeof sync>[0]> = {}): Promise<SyncReport> {
+	return sync({ agentDir, cloneUrl, selfIdentity: `${HOST}/me/pi-lockfile`, ...extra });
+}
+
+const statusOf = (r: SyncReport, id: string) => r.packages.find((p) => p.identity === `${HOST}/${id}`)?.status;
+
+before(() => {
+	// A dependency with an install script that leaves a marker when it runs.
+	const depSrc = join(root, "dep-src");
+	mkdirSync(depSrc, { recursive: true });
+	writeFileSync(
+		join(depSrc, "package.json"),
+		JSON.stringify({ name: "dep", version: "1.0.0", scripts: { install: "node -e \"require('fs').writeFileSync('built.txt','x')\"" } }),
+	);
+	writeFileSync(join(depSrc, "index.js"), "module.exports = 1;\n");
+	sh("npm", ["pack", "--silent", "--pack-destination", root], depSrc);
+
+	// acme/pi-tools: depends on the tarball and has its own postinstall.
+	const tools = makeRepo("acme/pi-tools");
+	writeFileSync(join(tools, "dep-1.0.0.tgz"), readFileSync(join(root, "dep-1.0.0.tgz")));
+	writeFileSync(
+		join(tools, "package.json"),
+		JSON.stringify({
+			name: "pi-tools",
+			version: "1.0.0",
+			pi: { extensions: ["./index.ts"] },
+			dependencies: { dep: "file:./dep-1.0.0.tgz" },
+			scripts: { postinstall: "node -e \"require('fs').writeFileSync('root-built.txt','x')\"" },
+		}),
+	);
+	writeFileSync(join(tools, "index.ts"), "export default function () {}\n");
+	toolsV1 = commitAll(tools, "v1");
+	writeFileSync(join(tools, "index.ts"), "export default function () { /* v2 */ }\n");
+	toolsV2 = commitAll(tools, "v2");
+
+	// me/dev-ext: tracked by branch, no dependencies.
+	const dev = makeRepo("me/dev-ext");
+	writeFileSync(join(dev, "index.ts"), "export default function () {}\n");
+	devTip1 = commitAll(dev, "dev 1");
+
+	// A package that the lists do not allow, already installed by pi.
+	mkdirSync(join(agentDir, "git", HOST, "old", "thing"), { recursive: true });
+	writeFileSync(join(agentDir, "git", HOST, "old", "thing", "index.ts"), "");
+
+	writeFileSync(
+		settingsPath,
+		JSON.stringify(
+			{
+				defaultModel: "some-model",
+				packages: ["npm:evil@1.0.0", "./my-dev-ext", `git:${HOST}/old/thing@v1`, `git:${HOST}/acme/pi-tools@main`],
+			},
+			null,
+			2,
+		),
+	);
+	writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+});
+
+after(() => rmSync(root, { recursive: true, force: true }));
+
+describe("sync", () => {
+	it("does nothing without a config", async () => {
+		const empty = mkdtempSync(join(tmpdir(), "pi-lockfile-empty-"));
+		const r = await sync({ agentDir: empty });
+		assert.equal(r.configured, false);
+		rmSync(empty, { recursive: true, force: true });
+	});
+
+	it("installs pinned and unpinned entries, removes the rest, keeps local paths", async () => {
+		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}`, skills: [] }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
+
+		const dry = await run({ dryRun: true });
+		assert.equal(statusOf(dry, "acme/pi-tools"), "would-update");
+		assert.equal(settings().packages.length, 4, "dry run changes nothing");
+
+		const r = await run();
+		assert.deepEqual(r.packages.map((p) => p.status), ["updated", "updated"]);
+		const s = settings();
+		assert.equal(s.defaultModel, "some-model", "other settings untouched");
+		assert.deepEqual(s.packages, [{ source: `git:${HOST}/acme/pi-tools@${toolsV1}`, skills: [] }, `git:${HOST}/me/dev-ext@main`, "./my-dev-ext"]);
+		assert.deepEqual(s.npmCommand, ["npm", "--ignore-scripts"]);
+		assert.deepEqual(r.removed.map((x) => x.source).sort(), [`git:${HOST}/old/thing@v1`, "npm:evil@1.0.0"]);
+		assert.equal(existsSync(join(agentDir, "git", HOST, "old", "thing")), false, "removed checkout deleted");
+
+		const tools = join(agentDir, "git", HOST, "acme", "pi-tools");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], tools), toolsV1);
+		assert.ok(existsSync(join(tools, "node_modules", "dep", "index.js")), "dependency installed");
+		assert.equal(existsSync(join(tools, "node_modules", "dep", "built.txt")), false, "dependency script did not run");
+		assert.equal(existsSync(join(tools, "root-built.txt")), false, "package's own script did not run");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], join(agentDir, "git", HOST, "me", "dev-ext")), devTip1);
+
+		const state = readState(agentDir);
+		assert.deepEqual(state?.packages.map((p) => p.commit), [toolsV1, devTip1]);
+	});
+
+	it("verifies without changes on a second run", async () => {
+		const r = await run();
+		assert.deepEqual(r.packages.map((p) => p.status), ["verified", "verified"]);
+		assert.equal(r.settingsChanged, false);
+	});
+
+	it("restores a modified checkout", async () => {
+		const tools = join(agentDir, "git", HOST, "acme", "pi-tools");
+		writeFileSync(join(tools, "index.ts"), "evil();\n");
+		const r = await run();
+		assert.equal(statusOf(r, "acme/pi-tools"), "updated");
+		assert.equal(readFileSync(join(tools, "index.ts"), "utf-8"), "export default function () {}\n");
+	});
+
+	it("moves to a new pin and runs only allowed builds", async () => {
+		writeList([
+			{ source: `git:${HOST}/acme/pi-tools@${toolsV2}`, skills: [], allowBuilds: ["dep"] },
+			{ source: `git:${HOST}/me/dev-ext@main`, unpinned: true },
+		]);
+		const r = await run();
+		assert.equal(statusOf(r, "acme/pi-tools"), "updated");
+		const tools = join(agentDir, "git", HOST, "acme", "pi-tools");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], tools), toolsV2);
+		assert.ok(existsSync(join(tools, "node_modules", "dep", "built.txt")), "allowed build ran");
+		assert.equal(existsSync(join(tools, "root-built.txt")), false, "package's own script still did not run");
+	});
+
+	it("follows an unpinned branch", async () => {
+		const dev = join(upstream, HOST, "me", "dev-ext");
+		writeFileSync(join(dev, "index.ts"), "export default function () { /* 2 */ }\n");
+		const tip2 = commitAll(dev, "dev 2");
+		const r = await run();
+		assert.equal(statusOf(r, "me/dev-ext"), "updated");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], join(agentDir, "git", HOST, "me", "dev-ext")), tip2);
+	});
+
+	it("keeps the last good entry when an update fails, and still applies removals", async () => {
+		const s = settings();
+		s.packages.push("npm:sneaky@2.0.0");
+		writeFileSync(settingsPath, JSON.stringify(s, null, 2));
+		writeList([{ source: `git:${HOST}/acme/pi-tools@${"c".repeat(40)}` }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
+
+		const r = await run();
+		assert.equal(statusOf(r, "acme/pi-tools"), "failed");
+		const after = settings();
+		assert.deepEqual(after.packages[0], { source: `git:${HOST}/acme/pi-tools@${toolsV2}`, skills: [] }, "old entry kept");
+		assert.ok(!after.packages.includes("npm:sneaky@2.0.0"), "removal still applied");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], join(agentDir, "git", HOST, "acme", "pi-tools")), toolsV2, "checkout untouched");
+		assert.equal(existsSync(join(agentDir, "git", HOST, "acme", "pi-tools.lockfile-staging")), false, "staging cleaned up");
+	});
+
+	it("applies nothing when lists disagree", async () => {
+		const second = join(root, "lists", "laptop.json");
+		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}` }], second);
+		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV2}` }]);
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath, second] }));
+		const before = readFileSync(settingsPath, "utf-8");
+		await assert.rejects(run(), /lists disagree/);
+		assert.equal(readFileSync(settingsPath, "utf-8"), before);
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+	});
+
+	it("falls back to the cached copy of an unreachable list, but not of an invalid one", async () => {
+		const url = "https://lists.example.test/default.json";
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [url] }));
+		const doc = JSON.stringify({ lockfileVersion: 1, packages: [{ source: `git:${HOST}/acme/pi-tools@${toolsV2}` }] });
+		const ok = (async () => new Response(doc, { status: 200 })) as typeof fetch;
+		const down = (async () => {
+			throw new Error("network down");
+		}) as typeof fetch;
+		const broken = (async () => new Response("{", { status: 200 })) as typeof fetch;
+
+		assert.equal((await run({ fetchImpl: ok })).lists[0]?.from, "fetched");
+		const cached = await run({ fetchImpl: down });
+		assert.equal(cached.lists[0]?.from, "cached");
+		assert.match(cached.warnings.join("\n"), /cached copy \(network down\)/);
+		await assert.rejects(run({ fetchImpl: broken }), /not valid JSON/);
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+	});
+});
+
+describe("checkProject", () => {
+	it("flags project packages outside the applied lists", () => {
+		const project = join(root, "project");
+		mkdirSync(join(project, ".pi", "extensions"), { recursive: true });
+		writeFileSync(join(project, ".pi", "extensions", "x.ts"), "");
+		writeFileSync(
+			join(project, ".pi", "settings.json"),
+			JSON.stringify({
+				packages: [`git:${HOST}/acme/pi-tools@${toolsV2}`, `git:${HOST}/acme/pi-tools-fork@${toolsV1}`, "npm:x@1.0.0", "./local"],
+			}),
+		);
+		const findings = checkProject(project, readState(agentDir));
+		assert.deepEqual(
+			findings.map((f) => f.problem),
+			["not in any list", "npm source, not allowed", "local path, not covered by any list", "project-local extensions, not covered by any list"],
+		);
+	});
+});

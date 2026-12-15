@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { resolveNpmCommand } from "../src/deps.ts";
+import { mergeLists, parseList, toSettingsEntry } from "../src/list.ts";
+import { planNpmCommand, planPackages, withFileLock } from "../src/settings.ts";
+import { checkoutPathOf, classifySettingsSource, parseGitSource } from "../src/source.ts";
+
+const SHA1 = "a".repeat(40);
+const SHA2 = "b".repeat(40);
+
+describe("parseGitSource", () => {
+	it("accepts the canonical form", () => {
+		assert.deepEqual(parseGitSource(`git:github.com/acme/pi-tools@${SHA1}`), {
+			raw: `git:github.com/acme/pi-tools@${SHA1}`,
+			host: "github.com",
+			path: "acme/pi-tools",
+			ref: SHA1,
+		});
+		const nested = parseGitSource("git:gitlab.com/group/sub/repo@main");
+		assert.equal(typeof nested === "object" && nested.path, "group/sub/repo");
+	});
+	for (const bad of [
+		"npm:pi-tools@1.0.0",
+		"https://github.com/acme/pi-tools",
+		"git:git@github.com:acme/pi-tools",
+		"git:https://github.com/acme/pi-tools",
+		"git:github.com/acme",
+		"git:github.com/acme/pi-tools.git",
+		"git:github.com/acme/../x",
+		"git:localhost/acme/x",
+		"git:github.com/acme/x@",
+		"git:github.com/acme/x@-rf",
+		" git:github.com/acme/x",
+	]) {
+		it(`rejects ${JSON.stringify(bad)}`, () => assert.equal(typeof parseGitSource(bad), "string"));
+	}
+	it("computes the same checkout path as pi", () => {
+		const s = parseGitSource(`git:github.com/acme/pi-tools@${SHA1}`);
+		assert.ok(typeof s === "object");
+		assert.equal(checkoutPathOf("/home/u/.pi/agent", s), "/home/u/.pi/agent/git/github.com/acme/pi-tools");
+	});
+});
+
+describe("classifySettingsSource", () => {
+	it("tells local, npm and git apart like pi", () => {
+		assert.deepEqual(classifySettingsSource("./ext"), { kind: "local" });
+		assert.deepEqual(classifySettingsSource("/abs/ext"), { kind: "local" });
+		assert.deepEqual(classifySettingsSource("~/ext"), { kind: "local" });
+		assert.deepEqual(classifySettingsSource("npm:@scope/pkg@1.2.3"), { kind: "npm", name: "@scope/pkg" });
+		assert.deepEqual(classifySettingsSource("npm:pkg"), { kind: "npm", name: "pkg" });
+		assert.deepEqual(classifySettingsSource("git:github.com/a/b@v1"), { kind: "git", identity: "github.com/a/b", ref: "v1" });
+		assert.deepEqual(classifySettingsSource("https://github.com/a/b.git"), { kind: "git", identity: "github.com/a/b", ref: undefined });
+		assert.deepEqual(classifySettingsSource("git:git@github.com:a/b@main"), { kind: "git", identity: "github.com/a/b", ref: "main" });
+		assert.deepEqual(classifySettingsSource("some-dir"), { kind: "local" });
+	});
+});
+
+describe("parseList", () => {
+	const list = (packages: unknown[]) => ({ lockfileVersion: 1, packages });
+
+	it("requires a full commit unless unpinned", () => {
+		assert.throws(() => parseList(list([{ source: "git:github.com/a/b@main" }]), "l"), /must pin a full commit SHA/);
+		assert.throws(() => parseList(list([{ source: "git:github.com/a/b@abc123" }]), "l"), /must pin a full commit SHA/);
+		const ok = parseList(list([{ source: "git:github.com/a/b@main", unpinned: true }, { source: "git:github.com/a/c", unpinned: true }]), "l");
+		assert.equal(ok.entries.length, 2);
+		assert.throws(() => parseList(list([{ source: `git:github.com/a/b@${SHA1}`, unpinned: true }]), "l"), /not needed/);
+	});
+
+	it("reports every problem at once", () => {
+		const err = (() => {
+			try {
+				parseList(list([{ source: "npm:x@1.0.0" }, { source: `git:github.com/a/b@${SHA1}`, extra: 1 }, { source: `git:github.com/a/b@${SHA2}` }]), "l");
+			} catch (e) {
+				return (e as Error).message;
+			}
+		})();
+		assert.match(err!, /only git: sources/);
+		assert.match(err!, /unknown key "extra"/);
+		assert.match(err!, /appears more than once/);
+	});
+
+	it("rejects other versions and bad allowBuilds", () => {
+		assert.throws(() => parseList({ lockfileVersion: 2, packages: [] }, "l"), /unsupported lockfileVersion/);
+		assert.throws(() => parseList(list([{ source: `git:github.com/a/b@${SHA1}`, allowBuilds: ["../x"] }]), "l"), /not an npm package name/);
+	});
+
+	it("turns entries into pi settings entries", () => {
+		const { entries } = parseList(list([{ source: `git:github.com/a/b@${SHA1}` }, { source: `git:github.com/a/c@${SHA1}`, skills: [], allowBuilds: ["esbuild"], note: "x" }]), "l");
+		assert.equal(toSettingsEntry(entries[0]!), `git:github.com/a/b@${SHA1}`);
+		assert.deepEqual(toSettingsEntry(entries[1]!), { source: `git:github.com/a/c@${SHA1}`, skills: [] });
+	});
+});
+
+describe("mergeLists", () => {
+	const l = (origin: string, packages: unknown[]) => parseList({ lockfileVersion: 1, packages }, origin);
+	it("unions lists and accepts identical duplicates", () => {
+		const merged = mergeLists([
+			l("base", [{ source: `git:github.com/a/b@${SHA1}` }]),
+			l("laptop", [{ source: `git:github.com/a/b@${SHA1}` }, { source: `git:github.com/a/c@${SHA1}` }]),
+		]);
+		assert.deepEqual(merged.map((e) => e.source.raw), [`git:github.com/a/b@${SHA1}`, `git:github.com/a/c@${SHA1}`]);
+	});
+	it("refuses lists that disagree", () => {
+		assert.throws(
+			() => mergeLists([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA2}` }])]),
+			/lists disagree.*base has .*laptop has/s,
+		);
+		assert.throws(
+			() => mergeLists([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA1}`, skills: [] }])]),
+			/lists disagree/,
+		);
+	});
+});
+
+describe("planPackages", () => {
+	it("keeps local paths and self, replaces listed, removes the rest", () => {
+		const plan = planPackages(
+			[
+				"npm:evil@1.0.0",
+				"./dev-ext",
+				{ source: "git:github.com/a/b@old", skills: ["x"] },
+				"git:github.com/a/gone@v1",
+				"git:github.com/me/pi-lockfile@abc",
+				"/abs/other",
+			],
+			[{ identity: "github.com/a/b", entry: `git:github.com/a/b@${SHA1}` }],
+			"github.com/me/pi-lockfile",
+		);
+		assert.deepEqual(plan.next, ["git:github.com/me/pi-lockfile@abc", `git:github.com/a/b@${SHA1}`, "./dev-ext", "/abs/other"]);
+		assert.deepEqual(plan.removed.map((r) => [r.kind, r.identity]), [
+			["npm", "evil"],
+			["git", "github.com/a/gone"],
+		]);
+		assert.equal(plan.keptSelf, "git:github.com/me/pi-lockfile@abc");
+	});
+	it("puts self first when a list includes it", () => {
+		const plan = planPackages(
+			[],
+			[
+				{ identity: "github.com/a/b", entry: "git:github.com/a/b@1" },
+				{ identity: "github.com/me/pi-lockfile", entry: "git:github.com/me/pi-lockfile@2" },
+			],
+			"github.com/me/pi-lockfile",
+		);
+		assert.deepEqual(plan.next, ["git:github.com/me/pi-lockfile@2", "git:github.com/a/b@1"]);
+	});
+});
+
+describe("planNpmCommand", () => {
+	it("adds --ignore-scripts right after the package manager", () => {
+		assert.deepEqual(planNpmCommand(undefined).next, ["npm", "--ignore-scripts"]);
+		assert.deepEqual(planNpmCommand(["mise", "exec", "node@22", "--", "npm"]).next, ["mise", "exec", "node@22", "--", "npm", "--ignore-scripts"]);
+		assert.deepEqual(planNpmCommand(["pnpm"]).next, ["pnpm", "--ignore-scripts"]);
+		assert.deepEqual(planNpmCommand(["npm", "--ignore-scripts"]), {});
+		assert.match(planNpmCommand(["bun"]).warning!, /cannot add/);
+		assert.match(planNpmCommand("npm").warning!, /malformed/);
+	});
+	it("matches pi's reading of npmCommand", () => {
+		assert.equal(resolveNpmCommand(undefined).name, "npm");
+		assert.equal(resolveNpmCommand(["mise", "exec", "node@22", "--", "pnpm"]).name, "pnpm");
+		assert.throws(() => resolveNpmCommand(["yarn"]), /does not name/);
+	});
+});
+
+describe("withFileLock", () => {
+	it("serializes holders and breaks stale locks", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pl-lock-"));
+		const file = join(dir, "settings.json");
+		const order: string[] = [];
+		await Promise.all([
+			withFileLock(file, async () => {
+				order.push("a-in");
+				await new Promise((r) => setTimeout(r, 60));
+				order.push("a-out");
+			}),
+			(async () => {
+				await new Promise((r) => setTimeout(r, 10));
+				await withFileLock(file, () => {
+					order.push("b");
+				});
+			})(),
+		]);
+		assert.deepEqual(order, ["a-in", "a-out", "b"]);
+
+		mkdirSync(`${file}.lock`);
+		const old = new Date(Date.now() - 60_000);
+		utimesSync(`${file}.lock`, old, old);
+		await withFileLock(file, () => order.push("c"));
+		assert.equal(order.at(-1), "c");
+		rmSync(dir, { recursive: true, force: true });
+	});
+});

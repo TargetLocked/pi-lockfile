@@ -1,0 +1,28 @@
+{
+  "name": "pi-lockfile",
+  "version": "0.1.0",
+  "description": "Keep pi's packages pinned to allowlists of audited git commits; installs without lifecycle scripts.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": ["pi-package", "pi", "allowlist", "supply-chain"],
+  "repository": { "type": "git", "url": "https://github.com/TargetLocked/pi-lockfile" },
+  "engines": { "node": ">=22.18" },
+  "pi": {
+    "extensions": ["./src/extension.ts"]
+  },
+  "bin": { "pi-lockfile": "./src/cli.ts" },
+  "files": ["src", "examples", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test 'test/*.test.ts'",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.0"
+  }
+}
