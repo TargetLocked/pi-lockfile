@@ -3,7 +3,7 @@
  *
  *   git:<host>/<owner>/<repo>[@<ref>]
  *
- * pi accepts many more spellings (scp-like, https URLs, hosted shorthands). Lists are
+ * pi accepts many more spellings (scp-like, https URLs, hosted shorthands). Lockfiles are
  * restricted to this one so that the identity and checkout path computed here always
  * match what pi computes for the same string: pi keys git packages by `host/path` and
  * checks them out under `<agentDir>/git/<host>/<path>`.

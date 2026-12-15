@@ -1,7 +1,7 @@
 {
-  "lists": [
-    "https://raw.githubusercontent.com/TargetLocked/pi-lockfile-lists/main/base.json",
-    "./lists/laptop.json"
+  "lockfiles": [
+    "https://example.org/pi/base.json",
+    "./lockfiles/laptop.json"
   ],
   "guardNativeInstalls": true
 }

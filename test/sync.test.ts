@@ -34,7 +34,7 @@ function commitAll(dir: string, message: string): string {
 const root = mkdtempSync(join(tmpdir(), "pi-lockfile-it-"));
 const upstream = join(root, "upstream");
 const agentDir = join(root, "agent");
-const listPath = join(root, "lists", "default.json");
+const lockfilePath = join(root, "lockfiles", "base.json");
 const settingsPath = join(agentDir, "settings.json");
 const HOST = "example.test";
 const cloneUrl = (s: { host: string; path: string }) => `file://${join(upstream, s.host, s.path)}`;
@@ -50,7 +50,7 @@ function makeRepo(path: string): string {
 	return dir;
 }
 
-function writeList(packages: unknown[], path = listPath) {
+function writeLockfile(packages: unknown[], path = lockfilePath) {
 	mkdirSync(join(path, ".."), { recursive: true });
 	writeFileSync(path, JSON.stringify({ lockfileVersion: 1, packages }, null, 2));
 }
@@ -99,7 +99,7 @@ before(() => {
 	writeFileSync(join(dev, "index.ts"), "export default function () {}\n");
 	devTip1 = commitAll(dev, "dev 1");
 
-	// A package that the lists do not allow, already installed by pi.
+	// A package that no lockfile pins, already installed by pi.
 	mkdirSync(join(agentDir, "git", HOST, "old", "thing"), { recursive: true });
 	writeFileSync(join(agentDir, "git", HOST, "old", "thing", "index.ts"), "");
 
@@ -114,7 +114,7 @@ before(() => {
 			2,
 		),
 	);
-	writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+	writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [lockfilePath] }));
 });
 
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -128,7 +128,7 @@ describe("sync", () => {
 	});
 
 	it("installs pinned and unpinned entries, removes the rest, keeps local paths", async () => {
-		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}`, skills: [] }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
+		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}`, skills: [] }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
 
 		const dry = await run({ dryRun: true });
 		assert.equal(statusOf(dry, "acme/pi-tools"), "would-update");
@@ -169,7 +169,7 @@ describe("sync", () => {
 	});
 
 	it("moves to a new pin and runs only allowed builds", async () => {
-		writeList([
+		writeLockfile([
 			{ source: `git:${HOST}/acme/pi-tools@${toolsV2}`, skills: [], allowBuilds: ["dep"] },
 			{ source: `git:${HOST}/me/dev-ext@main`, unpinned: true },
 		]);
@@ -194,7 +194,7 @@ describe("sync", () => {
 		const s = settings();
 		s.packages.push("npm:sneaky@2.0.0");
 		writeFileSync(settingsPath, JSON.stringify(s, null, 2));
-		writeList([{ source: `git:${HOST}/acme/pi-tools@${"c".repeat(40)}` }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
+		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${"c".repeat(40)}` }, { source: `git:${HOST}/me/dev-ext@main`, unpinned: true }]);
 
 		const r = await run();
 		assert.equal(statusOf(r, "acme/pi-tools"), "failed");
@@ -205,20 +205,20 @@ describe("sync", () => {
 		assert.equal(existsSync(join(agentDir, "git", HOST, "acme", "pi-tools.lockfile-staging")), false, "staging cleaned up");
 	});
 
-	it("applies nothing when lists disagree", async () => {
-		const second = join(root, "lists", "laptop.json");
-		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}` }], second);
-		writeList([{ source: `git:${HOST}/acme/pi-tools@${toolsV2}` }]);
-		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath, second] }));
+	it("applies nothing when lockfiles disagree", async () => {
+		const second = join(root, "lockfiles", "laptop.json");
+		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}` }], second);
+		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${toolsV2}` }]);
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [lockfilePath, second] }));
 		const before = readFileSync(settingsPath, "utf-8");
-		await assert.rejects(run(), /lists disagree/);
+		await assert.rejects(run(), /lockfiles disagree/);
 		assert.equal(readFileSync(settingsPath, "utf-8"), before);
-		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [lockfilePath] }));
 	});
 
-	it("falls back to the cached copy of an unreachable list, but not of an invalid one", async () => {
-		const url = "https://lists.example.test/default.json";
-		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [url] }));
+	it("falls back to the cached copy of an unreachable lockfile, but not of an invalid one", async () => {
+		const url = "https://lockfiles.example.test/base.json";
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [url] }));
 		const doc = JSON.stringify({ lockfileVersion: 1, packages: [{ source: `git:${HOST}/acme/pi-tools@${toolsV2}` }] });
 		const ok = (async () => new Response(doc, { status: 200 })) as typeof fetch;
 		const down = (async () => {
@@ -226,17 +226,17 @@ describe("sync", () => {
 		}) as typeof fetch;
 		const broken = (async () => new Response("{", { status: 200 })) as typeof fetch;
 
-		assert.equal((await run({ fetchImpl: ok })).lists[0]?.from, "fetched");
+		assert.equal((await run({ fetchImpl: ok })).lockfiles[0]?.from, "fetched");
 		const cached = await run({ fetchImpl: down });
-		assert.equal(cached.lists[0]?.from, "cached");
+		assert.equal(cached.lockfiles[0]?.from, "cached");
 		assert.match(cached.warnings.join("\n"), /cached copy \(network down\)/);
 		await assert.rejects(run({ fetchImpl: broken }), /not valid JSON/);
-		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lists: [listPath] }));
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [lockfilePath] }));
 	});
 });
 
 describe("checkProject", () => {
-	it("flags project packages outside the applied lists", () => {
+	it("flags project packages outside the applied lockfiles", () => {
 		const project = join(root, "project");
 		mkdirSync(join(project, ".pi", "extensions"), { recursive: true });
 		writeFileSync(join(project, ".pi", "extensions", "x.ts"), "");
@@ -249,7 +249,7 @@ describe("checkProject", () => {
 		const findings = checkProject(project, readState(agentDir));
 		assert.deepEqual(
 			findings.map((f) => f.problem),
-			["not in any list", "npm source, not allowed", "local path, not covered by any list", "project-local extensions, not covered by any list"],
+			["not in any lockfile", "npm source, never locked", "local path, not covered by any lockfile", "project-local extensions, not covered by any lockfile"],
 		);
 	});
 });

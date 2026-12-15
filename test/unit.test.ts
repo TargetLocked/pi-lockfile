@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { resolveNpmCommand } from "../src/deps.ts";
-import { mergeLists, parseList, toSettingsEntry } from "../src/list.ts";
+import { mergeLockfiles, parseLockfile, toSettingsEntry } from "../src/lockfile.ts";
 import { planNpmCommand, planPackages, withFileLock } from "../src/settings.ts";
 import { checkoutPathOf, classifySettingsSource, parseGitSource } from "../src/source.ts";
 
@@ -58,21 +58,21 @@ describe("classifySettingsSource", () => {
 	});
 });
 
-describe("parseList", () => {
-	const list = (packages: unknown[]) => ({ lockfileVersion: 1, packages });
+describe("parseLockfile", () => {
+	const lockfile = (packages: unknown[]) => ({ lockfileVersion: 1, packages });
 
 	it("requires a full commit unless unpinned", () => {
-		assert.throws(() => parseList(list([{ source: "git:github.com/a/b@main" }]), "l"), /must pin a full commit SHA/);
-		assert.throws(() => parseList(list([{ source: "git:github.com/a/b@abc123" }]), "l"), /must pin a full commit SHA/);
-		const ok = parseList(list([{ source: "git:github.com/a/b@main", unpinned: true }, { source: "git:github.com/a/c", unpinned: true }]), "l");
+		assert.throws(() => parseLockfile(lockfile([{ source: "git:github.com/a/b@main" }]), "l"), /must pin a full commit SHA/);
+		assert.throws(() => parseLockfile(lockfile([{ source: "git:github.com/a/b@abc123" }]), "l"), /must pin a full commit SHA/);
+		const ok = parseLockfile(lockfile([{ source: "git:github.com/a/b@main", unpinned: true }, { source: "git:github.com/a/c", unpinned: true }]), "l");
 		assert.equal(ok.entries.length, 2);
-		assert.throws(() => parseList(list([{ source: `git:github.com/a/b@${SHA1}`, unpinned: true }]), "l"), /not needed/);
+		assert.throws(() => parseLockfile(lockfile([{ source: `git:github.com/a/b@${SHA1}`, unpinned: true }]), "l"), /not needed/);
 	});
 
 	it("reports every problem at once", () => {
 		const err = (() => {
 			try {
-				parseList(list([{ source: "npm:x@1.0.0" }, { source: `git:github.com/a/b@${SHA1}`, extra: 1 }, { source: `git:github.com/a/b@${SHA2}` }]), "l");
+				parseLockfile(lockfile([{ source: "npm:x@1.0.0" }, { source: `git:github.com/a/b@${SHA1}`, extra: 1 }, { source: `git:github.com/a/b@${SHA2}` }]), "l");
 			} catch (e) {
 				return (e as Error).message;
 			}
@@ -83,40 +83,40 @@ describe("parseList", () => {
 	});
 
 	it("rejects other versions and bad allowBuilds", () => {
-		assert.throws(() => parseList({ lockfileVersion: 2, packages: [] }, "l"), /unsupported lockfileVersion/);
-		assert.throws(() => parseList(list([{ source: `git:github.com/a/b@${SHA1}`, allowBuilds: ["../x"] }]), "l"), /not an npm package name/);
+		assert.throws(() => parseLockfile({ lockfileVersion: 2, packages: [] }, "l"), /unsupported lockfileVersion/);
+		assert.throws(() => parseLockfile(lockfile([{ source: `git:github.com/a/b@${SHA1}`, allowBuilds: ["../x"] }]), "l"), /not an npm package name/);
 	});
 
 	it("turns entries into pi settings entries", () => {
-		const { entries } = parseList(list([{ source: `git:github.com/a/b@${SHA1}` }, { source: `git:github.com/a/c@${SHA1}`, skills: [], allowBuilds: ["esbuild"], note: "x" }]), "l");
+		const { entries } = parseLockfile(lockfile([{ source: `git:github.com/a/b@${SHA1}` }, { source: `git:github.com/a/c@${SHA1}`, skills: [], allowBuilds: ["esbuild"], note: "x" }]), "l");
 		assert.equal(toSettingsEntry(entries[0]!), `git:github.com/a/b@${SHA1}`);
 		assert.deepEqual(toSettingsEntry(entries[1]!), { source: `git:github.com/a/c@${SHA1}`, skills: [] });
 	});
 });
 
-describe("mergeLists", () => {
-	const l = (origin: string, packages: unknown[]) => parseList({ lockfileVersion: 1, packages }, origin);
-	it("unions lists and accepts identical duplicates", () => {
-		const merged = mergeLists([
+describe("mergeLockfiles", () => {
+	const l = (origin: string, packages: unknown[]) => parseLockfile({ lockfileVersion: 1, packages }, origin);
+	it("unions lockfiles and accepts identical duplicates", () => {
+		const merged = mergeLockfiles([
 			l("base", [{ source: `git:github.com/a/b@${SHA1}` }]),
 			l("laptop", [{ source: `git:github.com/a/b@${SHA1}` }, { source: `git:github.com/a/c@${SHA1}` }]),
 		]);
 		assert.deepEqual(merged.map((e) => e.source.raw), [`git:github.com/a/b@${SHA1}`, `git:github.com/a/c@${SHA1}`]);
 	});
-	it("refuses lists that disagree", () => {
+	it("refuses lockfiles that disagree", () => {
 		assert.throws(
-			() => mergeLists([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA2}` }])]),
-			/lists disagree.*base has .*laptop has/s,
+			() => mergeLockfiles([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA2}` }])]),
+			/lockfiles disagree.*base has .*laptop has/s,
 		);
 		assert.throws(
-			() => mergeLists([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA1}`, skills: [] }])]),
-			/lists disagree/,
+			() => mergeLockfiles([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA1}`, skills: [] }])]),
+			/lockfiles disagree/,
 		);
 	});
 });
 
 describe("planPackages", () => {
-	it("keeps local paths and self, replaces listed, removes the rest", () => {
+	it("keeps local paths and self, replaces locked entries, removes the rest", () => {
 		const plan = planPackages(
 			[
 				"npm:evil@1.0.0",
@@ -136,7 +136,7 @@ describe("planPackages", () => {
 		]);
 		assert.equal(plan.keptSelf, "git:github.com/me/pi-lockfile@abc");
 	});
-	it("puts self first when a list includes it", () => {
+	it("puts self first when a lockfile includes it", () => {
 		const plan = planPackages(
 			[],
 			[

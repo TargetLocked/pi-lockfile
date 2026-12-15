@@ -80,17 +80,17 @@ export function writeFileAtomic(path: string, content: string): void {
 
 export interface PackagesPlan {
 	next: SettingsPackage[];
-	/** Entries in settings that the lists do not allow. */
+	/** Entries in settings that no lockfile pins. */
 	removed: { source: string; kind: "git" | "npm"; identity: string }[];
 	/** Local-path entries, kept as they are. */
 	keptLocal: string[];
-	/** Our own entry, kept because no list mentions it. */
+	/** Our own entry, kept because no lockfile mentions it. */
 	keptSelf?: string;
 }
 
 /**
- * Strict merge: the lists own every npm and git entry; local paths survive.
- * Output order: our own entry, then list order, then local paths in their original order.
+ * Strict merge: the lockfiles own every npm and git entry; local paths survive.
+ * Output order: our own entry, then lockfile order, then local paths in their original order.
  */
 export function planPackages(
 	current: SettingsPackage[],
@@ -111,7 +111,7 @@ export function planPackages(
 		} else if (kind.kind === "npm") {
 			removed.push({ source, kind: "npm", identity: kind.name });
 		} else if (desiredIds.has(kind.identity)) {
-			// replaced by the list's entry below
+			// replaced by the lockfile's entry below
 		} else if (selfIdentity !== undefined && kind.identity === selfIdentity) {
 			selfEntry = pkg;
 		} else {

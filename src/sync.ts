@@ -1,11 +1,11 @@
 /**
- * Reconcile pi's installed packages with the subscribed lists.
+ * Reconcile pi's installed packages with the subscribed lockfiles.
  *
- * 1. Load the client config and every list (falling back to cached copies), merge them.
- * 2. For each allowed package, make sure its checkout is the allowed commit, clean, and has
+ * 1. Load the client config and every lockfile (falling back to cached copies), merge them.
+ * 2. For each locked package, make sure its checkout is the pinned commit, clean, and has
  *    its dependencies (installed without lifecycle scripts). Changed packages are built in
  *    a staging directory and swapped in, so a failure never leaves a half-updated checkout.
- * 3. Under pi's settings lock, rewrite `packages`: list entries, our own entry, local paths.
+ * 3. Under pi's settings lock, rewrite `packages`: lockfile entries, our own entry, local paths.
  *    Every other npm or git entry is removed, and so is its checkout.
  *
  * A package that fails to update keeps its current settings entry and checkout (keep the
@@ -14,10 +14,10 @@
 
 import { existsSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { type ClientConfig, loadConfig, loadLists, type LoadListsOptions, stateDirOf } from "./config.ts";
+import { type ClientConfig, loadConfig, loadLockfiles, type LoadLockfilesOptions, stateDirOf } from "./config.ts";
 import { hasMissingDependencies, installDependencies, resolveNpmCommand, uninstallNpmPackage } from "./deps.ts";
 import { freshCheckout, headOf, isDirty, originOf, remoteTip } from "./git.ts";
-import { type ListEntry, mergeLists, toSettingsEntry } from "./list.ts";
+import { type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
 import {
 	planNpmCommand,
 	planPackages,
@@ -30,7 +30,7 @@ import {
 } from "./settings.ts";
 import { checkoutPathOf, classifySettingsSource, cloneUrlOf, type GitSource, identityOf, insideRoot, isCommitSha } from "./source.ts";
 
-export interface SyncOptions extends LoadListsOptions {
+export interface SyncOptions extends LoadLockfilesOptions {
 	agentDir: string;
 	/** `host/path` of pi-lockfile's own package, so it is never removed. */
 	selfIdentity?: string;
@@ -50,7 +50,7 @@ export type PackageOutcome =
 export interface SyncReport {
 	configured: boolean;
 	dryRun: boolean;
-	lists: { location: string; from: "fetched" | "cached"; fetchError?: string }[];
+	lockfiles: { location: string; from: "fetched" | "cached"; fetchError?: string }[];
 	packages: PackageOutcome[];
 	removed: { source: string; kind: "git" | "npm" }[];
 	keptLocal: string[];
@@ -60,7 +60,7 @@ export interface SyncReport {
 	warnings: string[];
 }
 
-export interface LockfileState {
+export interface AppliedState {
 	appliedAt: string;
 	packages: { identity: string; source: string; commit: string }[];
 }
@@ -71,7 +71,7 @@ export async function sync(opts: SyncOptions): Promise<SyncReport> {
 	const report: SyncReport = {
 		configured: false,
 		dryRun: Boolean(opts.dryRun),
-		lists: [],
+		lockfiles: [],
 		packages: [],
 		removed: [],
 		keptLocal: [],
@@ -83,21 +83,21 @@ export async function sync(opts: SyncOptions): Promise<SyncReport> {
 	if (!config) return report;
 	report.configured = true;
 
-	// Any error up to here (unreadable list with no cache, invalid list, conflicting
-	// lists) throws: the caller keeps the current state and reports it.
-	const loaded = await loadLists(agentDir, config, opts);
-	report.lists = loaded.map((l) => ({ location: l.list.origin, from: l.from, fetchError: l.fetchError }));
+	// Any error up to here (unreadable lockfile with no cache, invalid lockfile,
+	// conflicting lockfiles) throws: the caller keeps the current state and reports it.
+	const loaded = await loadLockfiles(agentDir, config, opts);
+	report.lockfiles = loaded.map((l) => ({ location: l.lockfile.origin, from: l.from, fetchError: l.fetchError }));
 	for (const l of loaded) {
-		if (l.from === "cached") report.warnings.push(`${l.list.origin}: using the cached copy (${l.fetchError})`);
+		if (l.from === "cached") report.warnings.push(`${l.lockfile.origin}: using the cached copy (${l.fetchError})`);
 	}
-	const entries = mergeLists(loaded.map((l) => l.list));
+	const entries = mergeLockfiles(loaded.map((l) => l.lockfile));
 
 	const stateDir = stateDirOf(agentDir);
 	// Serialize syncs from concurrent pi sessions; one sync can take minutes.
 	return await withFileLock(join(stateDir, "sync"), () => apply(config, entries, report, opts, log), 15 * 60_000);
 }
 
-async function apply(config: ClientConfig, entries: ListEntry[], report: SyncReport, opts: SyncOptions, log: (m: string) => void): Promise<SyncReport> {
+async function apply(config: ClientConfig, entries: LockfileEntry[], report: SyncReport, opts: SyncOptions, log: (m: string) => void): Promise<SyncReport> {
 	const { agentDir } = opts;
 	const settingsPath = settingsPathOf(agentDir);
 	const before = readJsonObject(settingsPath);
@@ -112,7 +112,7 @@ async function apply(config: ClientConfig, entries: ListEntry[], report: SyncRep
 	}
 
 	const desired: { identity: string; entry: SettingsPackage }[] = [];
-	const state: LockfileState = { appliedAt: new Date().toISOString(), packages: [] };
+	const state: AppliedState = { appliedAt: new Date().toISOString(), packages: [] };
 
 	for (const entry of entries) {
 		const identity = identityOf(entry.source);
@@ -137,7 +137,7 @@ async function apply(config: ClientConfig, entries: ListEntry[], report: SyncRep
 	}
 
 	if (opts.selfIdentity && !entries.some((e) => identityOf(e.source) === opts.selfIdentity)) {
-		report.warnings.push(`no list mentions pi-lockfile itself (${opts.selfIdentity}); keeping its current entry`);
+		report.warnings.push(`no lockfile mentions pi-lockfile itself (${opts.selfIdentity}); keeping its current entry`);
 	}
 
 	let removed: ReturnType<typeof planPackages>["removed"] = [];
@@ -190,7 +190,7 @@ async function apply(config: ClientConfig, entries: ListEntry[], report: SyncRep
 }
 
 async function ensurePackage(
-	entry: ListEntry,
+	entry: LockfileEntry,
 	config: ClientConfig,
 	npm: ReturnType<typeof resolveNpmCommand>,
 	opts: SyncOptions,
@@ -247,7 +247,7 @@ function pruneEmptyParents(dir: string, root: string): void {
 	}
 }
 
-export function readState(agentDir: string): LockfileState | undefined {
+export function readState(agentDir: string): AppliedState | undefined {
 	const path = join(stateDirOf(agentDir), "state.json");
 	if (!existsSync(path)) return undefined;
 	try {
@@ -278,7 +278,7 @@ export function formatReport(r: SyncReport): string[] {
 	}
 	for (const x of r.removed) lines.push(`${r.dryRun ? "remove " : "removed"}  ${x.source}`);
 	for (const x of r.keptLocal) lines.push(`local    ${x}`);
-	if (r.keptSelf) lines.push(`self     ${r.keptSelf} (not in any list)`);
+	if (r.keptSelf) lines.push(`self     ${r.keptSelf} (not in any lockfile)`);
 	if (r.npmCommand) lines.push(`npmCommand ${JSON.stringify(r.npmCommand.from ?? null)} -> ${JSON.stringify(r.npmCommand.to)}`);
 	for (const w of r.warnings) lines.push(`warning: ${w}`);
 	return lines;

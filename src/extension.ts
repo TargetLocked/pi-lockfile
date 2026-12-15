@@ -1,10 +1,10 @@
 /**
- * pi-lockfile: keep pi's packages pinned to the lists you subscribe to.
+ * pi-lockfile: keep pi's packages pinned to the lockfiles you subscribe to.
  *
- * - On startup, syncs in the background: allowed packages are checked out at their
+ * - On startup, syncs in the background: locked packages are checked out at their
  *   pinned commit and verified, everything else (except local paths) is removed.
  *   Changes take effect after `/lockfile reload`.
- * - Warns when a project declares packages or extensions outside the lists.
+ * - Warns when a project declares packages or extensions outside the lockfiles.
  * - `/lockfile [status|sync|reload]`.
  */
 
@@ -47,7 +47,7 @@ export default function piLockfile(pi: ExtensionAPI) {
 		const findings = checkProject(cwd, readState(agentDir()));
 		if (findings.length === 0) return;
 		notify(
-			[`pi-lockfile: this project declares resources outside your lists:`, ...findings.map((f) => `  ${f.source}: ${f.problem}`)].join("\n"),
+			[`pi-lockfile: this project declares resources outside your lockfiles:`, ...findings.map((f) => `  ${f.source}: ${f.problem}`)].join("\n"),
 			"warning",
 		);
 	}

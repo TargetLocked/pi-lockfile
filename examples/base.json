@@ -4,12 +4,14 @@
   "packages": [
     {
       "source": "git:github.com/TargetLocked/pi-lockfile@0000000000000000000000000000000000000000",
-      "note": "pi-lockfile itself, so it is updated like everything else"
+      "note": "pi-lockfile itself, pinned and updated like everything else"
     },
     {
       "source": "git:github.com/example/pi-tools@1111111111111111111111111111111111111111",
       "skills": [],
-      "allowBuilds": ["esbuild"],
+      "allowBuilds": [
+        "esbuild"
+      ],
       "note": "extensions only; esbuild needs its install script"
     },
     {

@@ -1,9 +1,9 @@
 /**
- * Lists: the allowlist files pi-lockfile enforces.
+ * Lockfiles: the files pi-lockfile enforces, each pinning packages to exact commits.
  *
- * A client subscribes to one or more lists. They are merged as a union, and two lists
- * that name the same repository must agree on the exact source, or the merge fails and
- * nothing is applied.
+ * A client subscribes to one or more lockfiles. They are merged as a union, and two
+ * lockfiles that name the same repository must agree on the exact entry, or the merge
+ * fails and nothing is applied.
  */
 
 import { type GitSource, identityOf, isCommitSha, parseGitSource } from "./source.ts";
@@ -14,7 +14,7 @@ export const LOCKFILE_VERSION = 1;
 const FILTER_KEYS = ["extensions", "skills", "prompts", "themes"] as const;
 type FilterKey = (typeof FILTER_KEYS)[number];
 
-export interface ListEntry {
+export interface LockfileEntry {
 	source: GitSource;
 	/** pi resource filters (`extensions`, `skills`, `prompts`, `themes`) and `autoload`. */
 	filters: Partial<Record<FilterKey, string[]>> & { autoload?: boolean };
@@ -22,13 +22,13 @@ export interface ListEntry {
 	allowBuilds: string[];
 	/** Explicitly allowed to track a branch or the default branch instead of a commit. */
 	unpinned: boolean;
-	/** Which list the entry came from, for messages. */
+	/** Which lockfile the entry came from, for messages. */
 	origin: string;
 }
 
-export interface ParsedList {
+export interface ParsedLockfile {
 	origin: string;
-	entries: ListEntry[];
+	entries: LockfileEntry[];
 }
 
 const ENTRY_KEYS = new Set<string>([
@@ -42,12 +42,12 @@ const ENTRY_KEYS = new Set<string>([
 
 const NPM_NAME_RE = /^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 
-/** Validate one list document. Throws with every problem found, not just the first. */
-export function parseList(doc: unknown, origin: string): ParsedList {
+/** Validate one lockfile document. Throws with every problem found, not just the first. */
+export function parseLockfile(doc: unknown, origin: string): ParsedLockfile {
 	const errors: string[] = [];
 	const fail = (msg: string) => errors.push(msg);
 
-	if (!isObject(doc)) throw new Error(`${origin}: a list must be a JSON object`);
+	if (!isObject(doc)) throw new Error(`${origin}: a lockfile must be a JSON object`);
 	if (doc.lockfileVersion !== LOCKFILE_VERSION) {
 		throw new Error(`${origin}: unsupported lockfileVersion ${JSON.stringify(doc.lockfileVersion)} (expected ${LOCKFILE_VERSION})`);
 	}
@@ -58,7 +58,7 @@ export function parseList(doc: unknown, origin: string): ParsedList {
 	}
 	if (!Array.isArray(doc.packages)) throw new Error(`${origin}: "packages" must be an array`);
 
-	const entries: ListEntry[] = [];
+	const entries: LockfileEntry[] = [];
 	const seen = new Set<string>();
 	doc.packages.forEach((raw: unknown, i: number) => {
 		const where = `packages[${i}]`;
@@ -82,7 +82,7 @@ export function parseList(doc: unknown, origin: string): ParsedList {
 		if (seen.has(id)) fail(`${where}: ${id} appears more than once`);
 		seen.add(id);
 
-		const filters: ListEntry["filters"] = {};
+		const filters: LockfileEntry["filters"] = {};
 		for (const key of FILTER_KEYS) {
 			const value = raw[key];
 			if (value === undefined) continue;
@@ -114,17 +114,17 @@ export function parseList(doc: unknown, origin: string): ParsedList {
 	});
 
 	if (errors.length > 0) {
-		throw new Error(`${origin}: invalid list\n  - ${errors.join("\n  - ")}`);
+		throw new Error(`${origin}: invalid lockfile\n  - ${errors.join("\n  - ")}`);
 	}
 	return { origin, entries };
 }
 
-/** Union of several lists. Throws if two lists disagree about the same repository. */
-export function mergeLists(lists: ParsedList[]): ListEntry[] {
-	const byId = new Map<string, ListEntry>();
+/** Union of several lockfiles. Throws if two disagree about the same repository. */
+export function mergeLockfiles(lockfiles: ParsedLockfile[]): LockfileEntry[] {
+	const byId = new Map<string, LockfileEntry>();
 	const conflicts: string[] = [];
-	for (const list of lists) {
-		for (const entry of list.entries) {
+	for (const lockfile of lockfiles) {
+		for (const entry of lockfile.entries) {
 			const id = identityOf(entry.source);
 			const existing = byId.get(id);
 			if (!existing) {
@@ -137,19 +137,19 @@ export function mergeLists(lists: ParsedList[]): ListEntry[] {
 		}
 	}
 	if (conflicts.length > 0) {
-		throw new Error(`lists disagree, nothing applied:\n  - ${conflicts.join("\n  - ")}`);
+		throw new Error(`lockfiles disagree, nothing applied:\n  - ${conflicts.join("\n  - ")}`);
 	}
 	return [...byId.values()];
 }
 
-/** The `packages` entry pi should see for a list entry. */
-export function toSettingsEntry(entry: ListEntry): string | { source: string; [key: string]: unknown } {
+/** The `packages` entry pi should see for a lockfile entry. */
+export function toSettingsEntry(entry: LockfileEntry): string | { source: string; [key: string]: unknown } {
 	const hasFilters = Object.keys(entry.filters).length > 0;
 	if (!hasFilters) return entry.source.raw;
 	return { source: entry.source.raw, ...entry.filters };
 }
 
-function sameEntry(a: ListEntry, b: ListEntry): boolean {
+function sameEntry(a: LockfileEntry, b: LockfileEntry): boolean {
 	return (
 		a.source.raw === b.source.raw &&
 		a.unpinned === b.unpinned &&
@@ -158,7 +158,7 @@ function sameEntry(a: ListEntry, b: ListEntry): boolean {
 	);
 }
 
-function describe(e: ListEntry): string {
+function describe(e: LockfileEntry): string {
 	const extras: string[] = [];
 	if (Object.keys(e.filters).length) extras.push(`filters ${JSON.stringify(e.filters)}`);
 	if (e.allowBuilds.length) extras.push(`allowBuilds ${JSON.stringify(e.allowBuilds)}`);

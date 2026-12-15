@@ -1,22 +1,22 @@
 /**
- * Client configuration and list loading.
+ * Client configuration and lockfile loading.
  *
  * Config lives next to pi's own settings, at `<agentDir>/pi-lockfile.json`:
  *
  *   {
- *     "lists": ["https://example.org/pi/default.json", "./lists/laptop.json"],
+ *     "lockfiles": ["https://example.org/pi/base.json", "./lockfiles/laptop.json"],
  *     "guardNativeInstalls": true
  *   }
  *
- * Lists are fetched on every sync. A list that cannot be fetched falls back to the last
- * copy that validated (fail-static); a list with no such copy stops the whole sync.
+ * Lockfiles are fetched on every sync. One that cannot be fetched falls back to the last
+ * copy that validated (fail-static); one with no such copy stops the whole sync.
  */
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { isObject, type ParsedList, parseList } from "./list.ts";
+import { isObject, type ParsedLockfile, parseLockfile } from "./lockfile.ts";
 import { writeFileAtomic } from "./settings.ts";
 
 export const CONFIG_FILE = "pi-lockfile.json";
@@ -24,7 +24,7 @@ export const STATE_DIR = "pi-lockfile";
 
 export interface ClientConfig {
 	path: string;
-	lists: string[];
+	lockfiles: string[];
 	/** Add --ignore-scripts to pi's npmCommand so pi's own installs skip lifecycle scripts too. */
 	guardNativeInstalls: boolean;
 }
@@ -55,46 +55,46 @@ export function loadConfig(agentDir: string): ClientConfig | undefined {
 	}
 	if (!isObject(doc)) throw new Error(`${path}: must be a JSON object`);
 	for (const key of Object.keys(doc)) {
-		if (!["lists", "guardNativeInstalls", "$schema"].includes(key)) {
+		if (!["lockfiles", "guardNativeInstalls", "$schema"].includes(key)) {
 			throw new Error(`${path}: unknown key "${key}"`);
 		}
 	}
-	if (!Array.isArray(doc.lists) || doc.lists.length === 0 || !doc.lists.every((l: unknown) => typeof l === "string" && l.length > 0)) {
-		throw new Error(`${path}: "lists" must be a non-empty array of URLs or paths`);
+	if (!Array.isArray(doc.lockfiles) || doc.lockfiles.length === 0 || !doc.lockfiles.every((l: unknown) => typeof l === "string" && l.length > 0)) {
+		throw new Error(`${path}: "lockfiles" must be a non-empty array of URLs or paths`);
 	}
 	if (doc.guardNativeInstalls !== undefined && typeof doc.guardNativeInstalls !== "boolean") {
 		throw new Error(`${path}: "guardNativeInstalls" must be a boolean`);
 	}
 	const base = dirname(path);
-	const lists = (doc.lists as string[]).map((l) => normalizeLocation(l, base));
-	return { path, lists, guardNativeInstalls: doc.guardNativeInstalls ?? true };
+	const lockfiles = (doc.lockfiles as string[]).map((l) => normalizeLocation(l, base));
+	return { path, lockfiles, guardNativeInstalls: doc.guardNativeInstalls ?? true };
 }
 
 function normalizeLocation(location: string, base: string): string {
 	if (/^https:\/\//i.test(location)) return location;
 	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(location)) {
-		throw new Error(`list location must be https:// or a file path: ${location}`);
+		throw new Error(`lockfile location must be https:// or a file path: ${location}`);
 	}
 	const expanded = expandHome(location);
 	return isAbsolute(expanded) ? expanded : resolve(base, expanded);
 }
 
-export interface LoadedList {
-	list: ParsedList;
+export interface LoadedLockfile {
+	lockfile: ParsedLockfile;
 	/** "fetched" when this sync read it, "cached" when it fell back to the last good copy. */
 	from: "fetched" | "cached";
 	fetchError?: string;
 }
 
-export interface LoadListsOptions {
+export interface LoadLockfilesOptions {
 	fetchTimeoutMs?: number;
 	fetchImpl?: typeof fetch;
 }
 
-export async function loadLists(agentDir: string, config: ClientConfig, opts: LoadListsOptions = {}): Promise<LoadedList[]> {
+export async function loadLockfiles(agentDir: string, config: ClientConfig, opts: LoadLockfilesOptions = {}): Promise<LoadedLockfile[]> {
 	const cacheDir = join(stateDirOf(agentDir), "cache");
-	const results: LoadedList[] = [];
-	for (const location of config.lists) {
+	const results: LoadedLockfile[] = [];
+	for (const location of config.lockfiles) {
 		const cachePath = join(cacheDir, `${createHash("sha256").update(location).digest("hex").slice(0, 16)}.json`);
 		let text: string | undefined;
 		let fetchError: string | undefined;
@@ -104,30 +104,30 @@ export async function loadLists(agentDir: string, config: ClientConfig, opts: Lo
 			fetchError = (err as Error).message;
 		}
 		if (text !== undefined) {
-			// A list that fetches but does not validate is an error, not a reason to fall back:
-			// falling back would hide a broken or tampered list behind an old good one.
+			// A lockfile that fetches but does not validate is an error, not a reason to fall
+			// back: falling back would hide a broken or tampered one behind an old good copy.
 			let doc: unknown;
 			try {
 				doc = JSON.parse(stripBom(text));
 			} catch (err) {
 				throw new Error(`${location}: not valid JSON: ${(err as Error).message}`);
 			}
-			const list = parseList(doc, location);
+			const lockfile = parseLockfile(doc, location);
 			mkdirSync(cacheDir, { recursive: true });
 			writeFileAtomic(cachePath, JSON.stringify({ location, fetchedAt: new Date().toISOString(), doc }, null, 2));
-			results.push({ list, from: "fetched" });
+			results.push({ lockfile, from: "fetched" });
 			continue;
 		}
 		if (!existsSync(cachePath)) {
 			throw new Error(`${location}: could not be read (${fetchError}) and there is no cached copy`);
 		}
 		const cached = JSON.parse(readFileSync(cachePath, "utf-8"));
-		results.push({ list: parseList(cached.doc, location), from: "cached", fetchError });
+		results.push({ lockfile: parseLockfile(cached.doc, location), from: "cached", fetchError });
 	}
 	return results;
 }
 
-async function readLocation(location: string, opts: LoadListsOptions): Promise<string> {
+async function readLocation(location: string, opts: LoadLockfilesOptions): Promise<string> {
 	if (/^https:\/\//i.test(location)) {
 		const doFetch = opts.fetchImpl ?? fetch;
 		const res = await doFetch(location, {

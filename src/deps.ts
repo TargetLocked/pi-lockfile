@@ -4,8 +4,8 @@
  * pi installs git packages with `npm install --omit=dev --legacy-peer-deps --no-audit
  * --no-fund` and no `--ignore-scripts`, so the package's own install scripts and every
  * dependency's run. pi-lockfile installs with the same arguments plus `--ignore-scripts`,
- * uses `npm ci` when the package ships a lockfile, and then runs the scripts of only
- * the dependencies a list names in `allowBuilds` (like pnpm's onlyBuiltDependencies).
+ * uses `npm ci` when the package ships a package-lock.json, and then runs the scripts of only
+ * the dependencies a lockfile names in `allowBuilds` (like pnpm's onlyBuiltDependencies).
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -52,10 +52,10 @@ export function hasMissingDependencies(dir: string): boolean {
 	});
 }
 
-function installArgs(pm: PackageManagerName, hasLockfile: boolean): string[] {
+function installArgs(pm: PackageManagerName, hasPackageLock: boolean): string[] {
 	switch (pm) {
 		case "npm":
-			return [hasLockfile ? "ci" : "install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund", "--ignore-scripts"];
+			return [hasPackageLock ? "ci" : "install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund", "--ignore-scripts"];
 		case "pnpm":
 			return [
 				"install",
@@ -64,32 +64,32 @@ function installArgs(pm: PackageManagerName, hasLockfile: boolean): string[] {
 				"--config.auto-install-peers=false",
 				"--config.strict-peer-dependencies=false",
 				"--config.strict-dep-builds=false",
-				...(hasLockfile ? ["--frozen-lockfile"] : []),
+				...(hasPackageLock ? ["--frozen-lockfile"] : []),
 			];
 		case "bun":
-			return ["install", "--omit=dev", "--omit=peer", "--ignore-scripts", ...(hasLockfile ? ["--frozen-lockfile"] : [])];
+			return ["install", "--omit=dev", "--omit=peer", "--ignore-scripts", ...(hasPackageLock ? ["--frozen-lockfile"] : [])];
 	}
 }
 
-function lockfileFor(pm: PackageManagerName, dir: string): boolean {
+function packageLockFor(pm: PackageManagerName, dir: string): boolean {
 	const names = { npm: ["package-lock.json", "npm-shrinkwrap.json"], pnpm: ["pnpm-lock.yaml"], bun: ["bun.lock", "bun.lockb"] }[pm];
 	return names.some((n) => existsSync(join(dir, n)));
 }
 
 export interface InstallResult {
 	ran: boolean;
-	usedLockfile: boolean;
+	usedPackageLock: boolean;
 	built: string[];
 }
 
 export async function installDependencies(dir: string, npm: NpmCommand, allowBuilds: string[]): Promise<InstallResult> {
 	if (runtimeDependencies(dir).length === 0) {
 		if (allowBuilds.length > 0) throw new Error(`allowBuilds is set but ${dir} declares no dependencies`);
-		return { ran: false, usedLockfile: false, built: [] };
+		return { ran: false, usedPackageLock: false, built: [] };
 	}
-	const hasLockfile = lockfileFor(npm.name, dir);
+	const hasPackageLock = packageLockFor(npm.name, dir);
 	const prefix = npm.args.filter((a) => a !== "--ignore-scripts");
-	await run(npm.command, [...prefix, ...installArgs(npm.name, hasLockfile)], {
+	await run(npm.command, [...prefix, ...installArgs(npm.name, hasPackageLock)], {
 		cwd: dir,
 		env: { npm_config_ignore_scripts: "true", npm_config_fund: "false", npm_config_audit: "false" },
 		timeoutMs: 600_000,
@@ -107,7 +107,7 @@ export async function installDependencies(dir: string, npm: NpmCommand, allowBui
 			timeoutMs: 600_000,
 		});
 	}
-	return { ran: true, usedLockfile: hasLockfile, built: [...allowBuilds] };
+	return { ran: true, usedPackageLock: hasPackageLock, built: [...allowBuilds] };
 }
 
 export async function uninstallNpmPackage(agentDir: string, name: string, npm: NpmCommand): Promise<void> {
