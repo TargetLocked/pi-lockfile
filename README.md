@@ -100,6 +100,8 @@ node ~/.pi/agent/git/github.com/TargetLocked/pi-lockfile/src/cli.ts status   # e
 node ~/.pi/agent/git/github.com/TargetLocked/pi-lockfile/src/cli.ts sync --quiet
 ```
 
+`cli.ts validate base.json laptop.json` checks lockfiles with the same parser and merge as a client subscribed to all of them, for use before committing a change to a lockfile.
+
 ## Projects
 
 pi loads a project's `.pi/settings.json` packages and `.pi/extensions` only after you trust the project, and pi-lockfile does not rewrite them. Instead it warns, when a project asks for trust and at startup in a trusted project, about any project package that no lockfile pins (or that is pinned to a different commit), npm sources, local paths, and project-local extensions. It never decides trust for you.

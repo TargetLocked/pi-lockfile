@@ -6,14 +6,17 @@
  *   node src/cli.ts status            # what a sync would change
  *   node src/cli.ts sync              # apply
  *   node src/cli.ts sync --quiet      # for a shim: print only changes and problems
+ *   node src/cli.ts validate a.json b.json   # check lockfiles the way clients will read them
  *
- * Exit codes: 0 in sync / applied, 1 sync failed (nothing changed), 2 some packages failed,
- * 3 status found pending changes, 64 usage.
+ * Exit codes: 0 in sync / applied / valid, 1 sync failed (nothing changed) or invalid
+ * lockfile, 2 some packages failed, 3 status found pending changes, 64 usage.
  */
 
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { expandHome, getAgentDir } from "./config.ts";
+import { expandHome, getAgentDir, stripBom } from "./config.ts";
 import { selfIdentityOf } from "./extension.ts";
+import { mergeLockfiles, type ParsedLockfile, parseLockfile } from "./lockfile.ts";
 import { formatReport, sync } from "./sync.ts";
 
 async function main(argv: string[]): Promise<number> {
@@ -29,6 +32,7 @@ async function main(argv: string[]): Promise<number> {
 		else positional.push(a);
 	}
 	const command = positional[0] ?? "status";
+	if (command === "validate") return validate(positional.slice(1));
 	if (positional.length > 1 || (command !== "status" && command !== "sync")) return usage(64);
 
 	const dryRun = command === "status";
@@ -51,8 +55,36 @@ async function main(argv: string[]): Promise<number> {
 	return 0;
 }
 
+/** Parse each lockfile and merge them all, exactly as a client subscribed to all of them would. */
+function validate(files: string[]): number {
+	if (files.length === 0) return usage(64);
+	const parsed: ParsedLockfile[] = [];
+	let ok = true;
+	for (const file of files) {
+		try {
+			const lockfile = parseLockfile(JSON.parse(stripBom(readFileSync(file, "utf-8"))), file);
+			parsed.push(lockfile);
+			console.log(`ok       ${file}: ${lockfile.entries.length} package(s)`);
+		} catch (err) {
+			ok = false;
+			console.error(`invalid  ${(err as Error).message}`);
+		}
+	}
+	if (ok && parsed.length > 1) {
+		try {
+			mergeLockfiles(parsed);
+		} catch (err) {
+			ok = false;
+			console.error((err as Error).message);
+		}
+	}
+	return ok ? 0 : 1;
+}
+
 function usage(code: number): number {
-	(code === 0 ? console.log : console.error)("usage: pi-lockfile [status|sync] [--agent-dir DIR] [--quiet]");
+	(code === 0 ? console.log : console.error)(
+		"usage: pi-lockfile [status|sync] [--agent-dir DIR] [--quiet]\n       pi-lockfile validate LOCKFILE...",
+	);
 	return code;
 }
 
