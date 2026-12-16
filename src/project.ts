@@ -26,7 +26,10 @@ export function checkProject(cwd: string, state: AppliedState | undefined): Proj
 	} catch (err) {
 		findings.push({ source: settingsPath, problem: `unreadable: ${(err as Error).message}` });
 	}
-	const pinned = new Map((state?.packages ?? []).map((p) => [p.identity, p.source]));
+	const all = state?.packages ?? [];
+	// A package used from inside a monorepo does not pin the repository as a whole.
+	const pinned = new Map(all.filter((p) => p.path === undefined).map((p) => [p.identity, p.source]));
+	const byPath = new Set(all.filter((p) => p.path !== undefined).map((p) => p.identity));
 	for (const pkg of Array.isArray(settings.packages) ? settings.packages : []) {
 		const source = sourceOf(pkg);
 		if (!source) continue;
@@ -38,7 +41,8 @@ export function checkProject(cwd: string, state: AppliedState | undefined): Proj
 		} else {
 			const pinnedSource = pinned.get(kind.identity);
 			const isDeltaOverUser = typeof pkg === "object" && pkg !== null && (pkg as any).autoload === false;
-			if (pinnedSource === undefined) findings.push({ source, problem: "not in any lockfile" });
+			if (pinnedSource === undefined && byPath.has(kind.identity)) findings.push({ source, problem: "lockfiles pin only packages inside this repository" });
+			else if (pinnedSource === undefined) findings.push({ source, problem: "not in any lockfile" });
 			else if (pinnedSource !== source && !isDeltaOverUser) findings.push({ source, problem: `lockfile pins ${pinnedSource}` });
 		}
 	}

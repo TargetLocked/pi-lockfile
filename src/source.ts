@@ -83,6 +83,34 @@ export function checkoutPathOf(agentDir: string, source: GitSource): string {
 	return target;
 }
 
+/** pi-lockfile's own checkouts of monorepos, relative to the agent directory. */
+export const STORE_DIR = "pi-lockfile/git";
+
+/**
+ * Where pi-lockfile keeps the checkout of a repository whose packages are installed by
+ * `path`. Separate from pi's `<agentDir>/git`, which pi treats as its own.
+ */
+export function storeCheckoutPathOf(agentDir: string, source: GitSource): string {
+	return insideRoot(join(agentDir, ...STORE_DIR.split("/")), source.host, ...source.path.split("/"));
+}
+
+/**
+ * A package directory inside a repository: relative, forward slashes, no `.` or `..`
+ * segments, no leading or trailing slash. Returns an error string for anything else.
+ */
+export function parseSubdir(raw: unknown): { path: string } | string {
+	if (typeof raw !== "string" || raw === "") return `"path" must be a non-empty string`;
+	if (raw.startsWith("/") || raw.endsWith("/") || raw.includes("\\") || raw.includes("//")) {
+		return `"path" must be relative, with single forward slashes and no trailing slash (got ${JSON.stringify(raw)})`;
+	}
+	for (const segment of raw.split("/")) {
+		if (!SEGMENT_RE.test(segment) || segment === "." || segment === ".." || segment === ".git") {
+			return `invalid segment "${segment}" in "path" ${JSON.stringify(raw)}`;
+		}
+	}
+	return { path: raw };
+}
+
 export function withRef(source: GitSource, ref: string | undefined): string {
 	return ref ? `git:${source.host}/${source.path}@${ref}` : `git:${source.host}/${source.path}`;
 }

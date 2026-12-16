@@ -2,22 +2,33 @@
  * Reconcile pi's installed packages with the subscribed lockfiles.
  *
  * 1. Load the client config and every lockfile (falling back to cached copies), merge them.
- * 2. For each locked package, make sure its checkout is the pinned commit, clean, and has
- *    its dependencies (installed without lifecycle scripts). Changed packages are built in
+ * 2. For each locked repository, make sure its checkout is the pinned commit, clean, and has
+ *    its dependencies (installed without lifecycle scripts). Changed checkouts are built in
  *    a staging directory and swapped in, so a failure never leaves a half-updated checkout.
+ *    A whole repository is checked out where pi keeps git packages (`<agentDir>/git`); a
+ *    monorepo whose packages are listed by `path` is checked out once in pi-lockfile's own
+ *    store (`<agentDir>/pi-lockfile/git`), and pi gets each package as a local path into it.
  * 3. Under pi's settings lock, rewrite `packages`: lockfile entries, our own entry, local paths.
- *    Every other npm or git entry is removed, and so is its checkout.
+ *    Every other npm or git entry is removed, and so is its checkout; so is every store
+ *    checkout no lockfile names any more.
  *
  * A package that fails to update keeps its current settings entry and checkout (keep the
  * last good state), and the rest of the sync, revocations included, still applies.
  */
 
-import { existsSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { type ClientConfig, loadConfig, loadLockfiles, type LoadLockfilesOptions, stateDirOf } from "./config.ts";
-import { hasMissingDependencies, installDependencies, resolveNpmCommand, uninstallNpmPackage } from "./deps.ts";
+import { existsSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { type ClientConfig, expandHome, loadConfig, loadLockfiles, type LoadLockfilesOptions, stateDirOf } from "./config.ts";
+import {
+	hasMissingDependencies,
+	hasMissingSubdirDependencies,
+	installDependencies,
+	installSubdirDependencies,
+	resolveNpmCommand,
+	uninstallNpmPackage,
+} from "./deps.ts";
 import { freshCheckout, headOf, isDirty, originOf, remoteTip } from "./git.ts";
-import { type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
+import { entryKeyOf, type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
 import {
 	planNpmCommand,
 	planPackages,
@@ -28,7 +39,17 @@ import {
 	withFileLock,
 	writeFileAtomic,
 } from "./settings.ts";
-import { checkoutPathOf, classifySettingsSource, cloneUrlOf, type GitSource, identityOf, insideRoot, isCommitSha } from "./source.ts";
+import {
+	checkoutPathOf,
+	classifySettingsSource,
+	cloneUrlOf,
+	type GitSource,
+	identityOf,
+	insideRoot,
+	isCommitSha,
+	STORE_DIR,
+	storeCheckoutPathOf,
+} from "./source.ts";
 
 export interface SyncOptions extends LoadLockfilesOptions {
 	agentDir: string;
@@ -41,18 +62,20 @@ export interface SyncOptions extends LoadLockfilesOptions {
 	log?: (message: string) => void;
 }
 
-export type PackageOutcome =
-	| { identity: string; source: string; status: "verified"; commit: string }
-	| { identity: string; source: string; status: "updated"; commit: string; from?: string; built: string[] }
-	| { identity: string; source: string; status: "would-update"; commit: string; from?: string; reason: string }
-	| { identity: string; source: string; status: "failed"; error: string };
+/** One outcome per repository checkout; `paths` lists the packages used from a monorepo. */
+export type PackageOutcome = { identity: string; source: string; paths?: string[] } & (
+	| { status: "verified"; commit: string }
+	| { status: "updated"; commit: string; from?: string; built: string[] }
+	| { status: "would-update"; commit: string; from?: string; reason: string }
+	| { status: "failed"; error: string }
+);
 
 export interface SyncReport {
 	configured: boolean;
 	dryRun: boolean;
 	lockfiles: { location: string; from: "fetched" | "cached"; fetchError?: string }[];
 	packages: PackageOutcome[];
-	removed: { source: string; kind: "git" | "npm" }[];
+	removed: { source: string; kind: "git" | "npm" | "store" }[];
 	keptLocal: string[];
 	keptSelf?: string;
 	npmCommand?: { from: unknown; to: string[] };
@@ -62,7 +85,31 @@ export interface SyncReport {
 
 export interface AppliedState {
 	appliedAt: string;
-	packages: { identity: string; source: string; commit: string }[];
+	/** `path` is set for a package inside a monorepo; `identity` is always the repository. */
+	packages: { identity: string; source: string; commit: string; path?: string }[];
+}
+
+/** What gets checked out: a whole repository, or one monorepo with the packages used from it. */
+type Unit = { kind: "repo"; entry: LockfileEntry } | { kind: "paths"; source: GitSource; entries: LockfileEntry[] };
+
+function unitsOf(entries: LockfileEntry[]): Unit[] {
+	const units: Unit[] = [];
+	const groups = new Map<string, Extract<Unit, { kind: "paths" }>>();
+	for (const entry of entries) {
+		if (entry.path === undefined) {
+			units.push({ kind: "repo", entry });
+			continue;
+		}
+		const id = identityOf(entry.source);
+		const group = groups.get(id);
+		if (group) group.entries.push(entry);
+		else {
+			const unit = { kind: "paths" as const, source: entry.source, entries: [entry] };
+			groups.set(id, unit);
+			units.push(unit);
+		}
+	}
+	return units;
 }
 
 export async function sync(opts: SyncOptions): Promise<SyncReport> {
@@ -113,23 +160,37 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 
 	const desired: { identity: string; entry: SettingsPackage }[] = [];
 	const state: AppliedState = { appliedAt: new Date().toISOString(), packages: [] };
+	const units = unitsOf(entries);
+	const store = storeOf(agentDir, units);
 
-	for (const entry of entries) {
-		const identity = identityOf(entry.source);
+	for (const unit of units) {
+		const source = unit.kind === "repo" ? unit.entry.source : unit.source;
+		const identity = identityOf(source);
+		const members = unit.kind === "repo" ? [unit.entry] : unit.entries;
+		const paths = unit.kind === "paths" ? unit.entries.map((e) => e.path!) : undefined;
 		try {
-			const outcome = await ensurePackage(entry, config, npm, opts, log);
+			const outcome = await ensureUnit(unit, npm, opts, log);
 			report.packages.push(outcome);
 			if (outcome.status !== "failed") {
-				desired.push({ identity, entry: toSettingsEntry(entry) });
-				state.packages.push({ identity, source: entry.source.raw, commit: outcome.commit });
+				for (const e of members) {
+					desired.push({ identity: entryKeyOf(e), entry: toSettingsEntry(e) });
+					state.packages.push({ identity, source: e.source.raw, commit: outcome.commit, ...(e.path !== undefined ? { path: e.path } : {}) });
+				}
 			}
 		} catch (err) {
 			const error = (err as Error).message;
-			report.packages.push({ identity, source: entry.source.raw, status: "failed", error });
-			const keep = currentById.get(identity);
-			if (keep !== undefined) {
-				desired.push({ identity, entry: keep });
-				report.warnings.push(`${identity}: update failed, keeping ${sourceOf(keep)}: ${error}`);
+			report.packages.push({ identity, source: source.raw, ...(paths ? { paths } : {}), status: "failed", error });
+			// Keep the last good state: whatever settings had for this repository stays.
+			const keep =
+				unit.kind === "repo"
+					? [currentById.get(identity)].filter((p): p is SettingsPackage => p !== undefined).map((entry) => ({ identity, entry }))
+					: currentPackages.flatMap((entry) => {
+							const key = store.keyOf(sourceOf(entry) ?? "");
+							return key?.startsWith(`${identity}//`) ? [{ identity: key, entry }] : [];
+						});
+			if (keep.length > 0) {
+				desired.push(...keep);
+				report.warnings.push(`${identity}: update failed, keeping ${keep.map((k) => sourceOf(k.entry)).join(", ")}: ${error}`);
 			} else {
 				report.warnings.push(`${identity}: install failed, not added: ${error}`);
 			}
@@ -144,7 +205,7 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 	await withFileLock(settingsPath, () => {
 		// Re-read under the lock: pi may have written since we started.
 		const current = readJsonObject(settingsPath);
-		const plan = planPackages(Array.isArray(current.packages) ? current.packages : [], desired, opts.selfIdentity);
+		const plan = planPackages(Array.isArray(current.packages) ? current.packages : [], desired, opts.selfIdentity, store.keyOf);
 		removed = plan.removed;
 		report.removed = plan.removed.map((r) => ({ source: r.source, kind: r.kind }));
 		report.keptLocal = plan.keptLocal;
@@ -176,12 +237,24 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 				const dir = insideRoot(gitRoot, host!, ...rest);
 				rmSync(dir, { recursive: true, force: true });
 				pruneEmptyParents(dir, gitRoot);
-			} else {
+			} else if (r.kind === "npm") {
 				await uninstallNpmPackage(agentDir, r.identity, npm);
 			}
+			// "store" entries: their checkout goes below, once no entry uses it.
 			log(`removed ${r.source}`);
 		} catch (err) {
 			report.warnings.push(`${r.source}: removed from settings, but its files could not be deleted: ${(err as Error).message}`);
+		}
+	}
+	// Store checkouts of repositories no lockfile names any more (and leftovers of an
+	// interrupted update). A repository whose update failed is still named, so it stays.
+	for (const dir of store.unusedCheckouts()) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+			pruneEmptyParents(dir, store.root);
+			log(`removed checkout ${relative(agentDir, dir)}`);
+		} catch (err) {
+			report.warnings.push(`${dir}: could not be deleted: ${(err as Error).message}`);
 		}
 	}
 
@@ -189,16 +262,51 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 	return report;
 }
 
-async function ensurePackage(
-	entry: LockfileEntry,
-	config: ClientConfig,
-	npm: ReturnType<typeof resolveNpmCommand>,
-	opts: SyncOptions,
-	log: (m: string) => void,
-): Promise<PackageOutcome> {
-	const { source } = entry;
+async function ensureUnit(unit: Unit, npm: ReturnType<typeof resolveNpmCommand>, opts: SyncOptions, log: (m: string) => void): Promise<PackageOutcome> {
+	if (unit.kind === "repo") {
+		const { entry } = unit;
+		return ensureCheckout({
+			source: entry.source,
+			dir: checkoutPathOf(opts.agentDir, entry.source),
+			missingDependencies: (dir) => hasMissingDependencies(dir),
+			install: async (dir) => (await installDependencies(dir, npm, entry.allowBuilds)).built,
+			opts,
+			log,
+		});
+	}
+	const paths = unit.entries.map((e) => e.path!);
+	const allowBuilds = [...new Set(unit.entries.flatMap((e) => e.allowBuilds))];
+	return ensureCheckout({
+		source: unit.source,
+		paths,
+		dir: storeCheckoutPathOf(opts.agentDir, unit.source),
+		missingDependencies: (dir) => hasMissingSubdirDependencies(dir, paths),
+		install: async (dir) => {
+			for (const p of paths) {
+				const pkgDir = join(dir, ...p.split("/"));
+				if (!existsSync(pkgDir) || !statSync(pkgDir).isDirectory()) throw new Error(`${p} is not a directory at this commit`);
+			}
+			return (await installSubdirDependencies(dir, paths, npm, allowBuilds)).built;
+		},
+		opts,
+		log,
+	});
+}
+
+interface CheckoutTarget {
+	source: GitSource;
+	paths?: string[];
+	dir: string;
+	missingDependencies: (dir: string) => boolean;
+	/** Install dependencies into a checkout; returns the dependencies whose scripts ran. */
+	install: (dir: string) => Promise<string[]>;
+	opts: SyncOptions;
+	log: (m: string) => void;
+}
+
+async function ensureCheckout({ source, paths, dir, missingDependencies, install, opts, log }: CheckoutTarget): Promise<PackageOutcome> {
 	const identity = identityOf(source);
-	const dir = checkoutPathOf(opts.agentDir, source);
+	const base = { identity, source: source.raw, ...(paths ? { paths } : {}) };
 	const url = opts.cloneUrl ? opts.cloneUrl(source) : cloneUrlOf(source);
 	const target = isCommitSha(source.ref) ? source.ref! : await remoteTip(url, source.ref);
 
@@ -211,13 +319,13 @@ async function ensurePackage(
 	else if (await isDirty(dir)) reason = "tracked files modified";
 
 	if (reason === undefined) {
-		if (hasMissingDependencies(dir)) {
-			if (opts.dryRun) return { identity, source: source.raw, status: "would-update", commit: target, from: head, reason: "dependencies missing" };
-			await installDependencies(dir, npm, entry.allowBuilds);
+		if (missingDependencies(dir)) {
+			if (opts.dryRun) return { ...base, status: "would-update", commit: target, from: head, reason: "dependencies missing" };
+			await install(dir);
 		}
-		return { identity, source: source.raw, status: "verified", commit: target };
+		return { ...base, status: "verified", commit: target };
 	}
-	if (opts.dryRun) return { identity, source: source.raw, status: "would-update", commit: target, from: head, reason };
+	if (opts.dryRun) return { ...base, status: "would-update", commit: target, from: head, reason };
 
 	log(`${identity}: ${reason}, installing ${target.slice(0, 12)}`);
 	const staging = `${dir}.lockfile-staging`;
@@ -226,16 +334,56 @@ async function ensurePackage(
 	rmSync(old, { recursive: true, force: true });
 	try {
 		await freshCheckout(staging, url, target);
-		const installed = await installDependencies(staging, npm, entry.allowBuilds);
+		const built = await install(staging);
 		if (existsSync(dir)) renameSync(dir, old);
 		renameSync(staging, dir);
 		rmSync(old, { recursive: true, force: true });
-		return { identity, source: source.raw, status: "updated", commit: target, from: head, built: installed.built };
+		return { ...base, status: "updated", commit: target, from: head, built };
 	} catch (err) {
 		rmSync(staging, { recursive: true, force: true });
 		if (!existsSync(dir) && existsSync(old)) renameSync(old, dir);
 		throw err;
 	}
+}
+
+/**
+ * pi-lockfile's own checkouts of monorepos. `keyOf` tells which settings entries point
+ * into the store (and at which package); everything else is not ours to manage.
+ */
+function storeOf(agentDir: string, units: Unit[]) {
+	const root = resolve(agentDir, ...STORE_DIR.split("/"));
+	const repos = units.flatMap((u) => (u.kind === "paths" ? [{ identity: identityOf(u.source), dir: storeCheckoutPathOf(agentDir, u.source) }] : []));
+	return {
+		root,
+		/** `<identity>//<path>` for an entry into a known checkout, `store:<rel>` for any other store path, undefined outside the store. */
+		keyOf(source: string): string | undefined {
+			if (!source || classifySettingsSource(source).kind !== "local") return undefined;
+			const abs = resolve(agentDir, expandHome(source.trim()));
+			if (!abs.startsWith(root + sep)) return undefined;
+			for (const r of repos) {
+				if (abs.startsWith(r.dir + sep)) return `${r.identity}//${relative(r.dir, abs).split(sep).join("/")}`;
+			}
+			return `store:${relative(root, abs).split(sep).join("/")}`;
+		},
+		/** Checkouts in the store that no unit uses, including staging leftovers. */
+		unusedCheckouts(): string[] {
+			const keep = new Set(repos.map((r) => r.dir));
+			const found: string[] = [];
+			const walk = (dir: string, depth: number) => {
+				if (!existsSync(dir) || depth > 8) return;
+				if (existsSync(join(dir, ".git"))) {
+					if (!keep.has(dir)) found.push(dir);
+					return;
+				}
+				for (const name of readdirSync(dir)) {
+					const child = join(dir, name);
+					if (statSync(child).isDirectory()) walk(child, depth + 1);
+				}
+			};
+			walk(root, 0);
+			return found;
+		},
+	};
 }
 
 /** Remove directories left empty between `dir` and `root`, as pi does after a removal. */
@@ -257,22 +405,26 @@ export function readState(agentDir: string): AppliedState | undefined {
 	}
 }
 
+function name(p: PackageOutcome): string {
+	return p.paths ? `${p.identity} [${p.paths.join(", ")}]` : p.identity;
+}
+
 export function formatReport(r: SyncReport): string[] {
 	if (!r.configured) return ["pi-lockfile: no pi-lockfile.json, nothing enforced"];
 	const lines: string[] = [];
 	for (const p of r.packages) {
 		switch (p.status) {
 			case "verified":
-				lines.push(`ok       ${p.identity} @ ${p.commit.slice(0, 12)}`);
+				lines.push(`ok       ${name(p)} @ ${p.commit.slice(0, 12)}`);
 				break;
 			case "updated":
-				lines.push(`updated  ${p.identity} ${p.from ? p.from.slice(0, 12) : "(new)"} -> ${p.commit.slice(0, 12)}${p.built.length ? ` (built ${p.built.join(", ")})` : ""}`);
+				lines.push(`updated  ${name(p)} ${p.from ? p.from.slice(0, 12) : "(new)"} -> ${p.commit.slice(0, 12)}${p.built.length ? ` (built ${p.built.join(", ")})` : ""}`);
 				break;
 			case "would-update":
-				lines.push(`pending  ${p.identity} -> ${p.commit.slice(0, 12)} (${p.reason})`);
+				lines.push(`pending  ${name(p)} -> ${p.commit.slice(0, 12)} (${p.reason})`);
 				break;
 			case "failed":
-				lines.push(`FAILED   ${p.identity}: ${p.error}`);
+				lines.push(`FAILED   ${name(p)}: ${p.error}`);
 				break;
 		}
 	}

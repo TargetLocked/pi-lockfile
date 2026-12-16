@@ -18,6 +18,11 @@
       "source": "git:github.com/example/my-dev-extension@main",
       "unpinned": true,
       "note": "my own work in progress, follows the branch"
+    },
+    {
+      "source": "git:github.com/example/pi-packages@2222222222222222222222222222222222222222",
+      "path": "packages/pi-statusline",
+      "note": "one package from a monorepo; every path entry of a repository pins the same commit"
     }
   ]
 }

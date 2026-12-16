@@ -80,8 +80,8 @@ export function writeFileAtomic(path: string, content: string): void {
 
 export interface PackagesPlan {
 	next: SettingsPackage[];
-	/** Entries in settings that no lockfile pins. */
-	removed: { source: string; kind: "git" | "npm"; identity: string }[];
+	/** Entries in settings that no lockfile pins. "store": a local path into pi-lockfile's own checkouts. */
+	removed: { source: string; kind: "git" | "npm" | "store"; identity: string }[];
 	/** Local-path entries, kept as they are. */
 	keptLocal: string[];
 	/** Our own entry, kept because no lockfile mentions it. */
@@ -89,13 +89,15 @@ export interface PackagesPlan {
 }
 
 /**
- * Strict merge: the lockfiles own every npm and git entry; local paths survive.
+ * Strict merge: the lockfiles own every npm and git entry, and every local path into
+ * pi-lockfile's own store (`storeKeyOf` names those); other local paths survive.
  * Output order: our own entry, then lockfile order, then local paths in their original order.
  */
 export function planPackages(
 	current: SettingsPackage[],
 	desired: { identity: string; entry: SettingsPackage }[],
 	selfIdentity: string | undefined,
+	storeKeyOf: (source: string) => string | undefined = () => undefined,
 ): PackagesPlan {
 	const desiredIds = new Set(desired.map((d) => d.identity));
 	const keptLocal: SettingsPackage[] = [];
@@ -106,7 +108,10 @@ export function planPackages(
 		const source = sourceOf(pkg);
 		if (source === undefined) continue; // malformed, drop it
 		const kind = classifySettingsSource(source);
-		if (kind.kind === "local" || kind.kind === "unknown") {
+		const storeKey = kind.kind === "local" ? storeKeyOf(source) : undefined;
+		if (storeKey !== undefined) {
+			if (!desiredIds.has(storeKey)) removed.push({ source, kind: "store", identity: storeKey });
+		} else if (kind.kind === "local" || kind.kind === "unknown") {
 			keptLocal.push(pkg);
 		} else if (kind.kind === "npm") {
 			removed.push({ source, kind: "npm", identity: kind.name });
