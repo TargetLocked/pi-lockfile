@@ -22,7 +22,7 @@
     {
       "source": "git:github.com/example/pi-packages@2222222222222222222222222222222222222222",
       "path": "packages/pi-statusline",
-      "note": "one package from a monorepo; every path entry of a repository pins the same commit"
+      "note": "one package from a monorepo; each path entry pins its own commit"
     }
   ]
 }

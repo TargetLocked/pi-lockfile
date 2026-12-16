@@ -6,7 +6,7 @@
  * prompts for credentials.
  */
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync } from "node:fs";
 import { run } from "./proc.ts";
 
 const GIT_ENV = {
@@ -84,4 +84,64 @@ export async function freshCheckout(dir: string, url: string, sha: string): Prom
 	await git(["checkout", "-q", "--detach", "--force", sha], dir);
 	const head = await headOf(dir);
 	if (head !== sha) throw new Error(`checkout of ${sha} in ${dir} ended at ${head ?? "nothing"}`);
+}
+
+// ---------- bare clones and worktrees, for packages inside monorepos ----------
+
+/** Make sure `bare` is a bare repository fetching from `url`, in the object format of `sha`. */
+export async function ensureBareRepo(bare: string, url: string, sha: string): Promise<void> {
+	if (!existsSync(bare)) {
+		mkdirSync(bare, { recursive: true });
+		await git(["init", "-q", "--bare", `--object-format=${sha.length === 64 ? "sha256" : "sha1"}`, bare]);
+		await git(["remote", "add", "origin", url], bare);
+		return;
+	}
+	if ((await originOf(bare)) !== url) await git(["remote", "set-url", "origin", url], bare);
+}
+
+/** Fetch `sha` into `bare` unless it is already there. */
+export async function ensureCommit(bare: string, url: string, sha: string): Promise<void> {
+	const has = async () => {
+		try {
+			await git(["cat-file", "-e", `${sha}^{commit}`], bare);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	if (await has()) return;
+	try {
+		await git(["fetch", "-q", "--depth", "1", "--no-tags", "origin", sha], bare, 300_000);
+	} catch {
+		await git(["fetch", "-q", "--tags", "origin", "+refs/heads/*:refs/remotes/origin/*"], bare, 600_000);
+	}
+	if (!(await has())) throw new Error(`commit ${sha} is not available from ${url}`);
+}
+
+/** Check out `sha` from `bare` as a new detached worktree at `dir`, which must not exist. */
+export async function addWorktree(bare: string, dir: string, sha: string): Promise<void> {
+	if (existsSync(dir)) throw new Error(`${dir} already exists`);
+	await git(["worktree", "add", "-q", "--detach", "--force", dir, sha], bare);
+	const head = await headOf(dir);
+	if (head !== sha) throw new Error(`worktree of ${sha} at ${dir} ended at ${head ?? "nothing"}`);
+}
+
+/** Rename a worktree directory and tell the repository where it went. */
+export async function moveWorktree(bare: string, from: string, to: string): Promise<void> {
+	renameSync(from, to);
+	await git(["worktree", "repair", to], bare);
+}
+
+/** Forget worktrees whose directories are gone. */
+export async function pruneWorktrees(bare: string): Promise<void> {
+	await git(["worktree", "prune"], bare);
+}
+
+/** The repository a worktree belongs to (its common git directory), or undefined. */
+export async function commonDirOf(dir: string): Promise<string | undefined> {
+	try {
+		return realpathSync(await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], dir));
+	} catch {
+		return undefined;
+	}
 }

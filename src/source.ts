@@ -83,15 +83,40 @@ export function checkoutPathOf(agentDir: string, source: GitSource): string {
 	return target;
 }
 
-/** pi-lockfile's own checkouts of monorepos, relative to the agent directory. */
+/** pi-lockfile's worktrees of monorepos, relative to the agent directory. */
 export const STORE_DIR = "pi-lockfile/git";
+/** The bare clones those worktrees share, relative to the agent directory. */
+export const REPOS_DIR = "pi-lockfile/repos";
 
 /**
- * Where pi-lockfile keeps the checkout of a repository whose packages are installed by
- * `path`. Separate from pi's `<agentDir>/git`, which pi treats as its own.
+ * The bare clone that holds a monorepo's objects for all its worktrees. Separate from
+ * pi's `<agentDir>/git`, which pi treats as its own.
  */
-export function storeCheckoutPathOf(agentDir: string, source: GitSource): string {
-	return insideRoot(join(agentDir, ...STORE_DIR.split("/")), source.host, ...source.path.split("/"));
+export function storeRepoPathOf(agentDir: string, source: GitSource): string {
+	const segments = source.path.split("/");
+	segments[segments.length - 1] += ".git";
+	return insideRoot(join(agentDir, ...REPOS_DIR.split("/")), source.host, ...segments);
+}
+
+/** `<owner>/<repo>@<commit 12>`: one worktree per pinned commit of a monorepo. */
+export function worktreeNameOf(source: GitSource, commit: string): string {
+	return `${source.path}@${commit.slice(0, 12)}`;
+}
+
+export function storeWorktreePathOf(agentDir: string, source: GitSource, commit: string): string {
+	return insideRoot(join(agentDir, ...STORE_DIR.split("/")), source.host, ...worktreeNameOf(source, commit).split("/"));
+}
+
+/**
+ * Read a store settings path back: `<host>/<owner>/<repo>@<commit 12>/<path>` relative
+ * to the store, into the repository identity, the commit prefix and the package path.
+ */
+export function parseStorePath(rel: string): { identity: string; commit12: string; path: string } | undefined {
+	const segments = rel.split("/");
+	const at = segments.findIndex((s, i) => i >= 2 && /^[A-Za-z0-9_.-]+@[0-9a-f]{12}$/.test(s));
+	if (at < 0 || at === segments.length - 1) return undefined;
+	const [repo, commit12] = segments[at]!.split("@") as [string, string];
+	return { identity: [...segments.slice(0, at), repo].join("/"), commit12, path: segments.slice(at + 1).join("/") };
 }
 
 /**

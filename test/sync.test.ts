@@ -295,8 +295,15 @@ describe("checkProject", () => {
 });
 
 describe("monorepo packages by path", () => {
-	const store = (...p: string[]) => join(agentDir, "pi-lockfile", "git", HOST, ...p);
-	const storeSource = (repo: string, path: string) => `./pi-lockfile/git/${HOST}/${repo}/${path}`;
+	const wt = (repo: string, commit: string) => join(agentDir, "pi-lockfile", "git", HOST, ...`${repo}@${commit.slice(0, 12)}`.split("/"));
+	const bare = (repo: string) => join(agentDir, "pi-lockfile", "repos", HOST, ...`${repo}.git`.split("/"));
+	const storeSource = (repo: string, commit: string, path: string) => `./pi-lockfile/git/${HOST}/${repo}@${commit.slice(0, 12)}/${path}`;
+	// Linked worktrees of a bare clone; `git worktree list` also names the bare clone itself.
+	const worktrees = (repo: string) =>
+		sh("git", ["worktree", "list", "--porcelain"], bare(repo))
+			.split("\n\n")
+			.filter((block) => block.startsWith("worktree ") && !block.split("\n").includes("bare"));
+	const storeEntries = () => settings().packages.filter((p: any) => (typeof p === "string" ? p : p.source).includes("pi-lockfile/git"));
 	let wsV1 = "";
 	let wsV2 = "";
 	let pnpmV1 = "";
@@ -341,9 +348,16 @@ describe("monorepo packages by path", () => {
 		);
 		writeFileSync(join(pn, "packages", "p", "index.ts"), "export default function () {}\n");
 		pnpmV1 = commitAll(pn, "pnpm 1");
+
+		// A leftover 0.2 checkout and its settings entry, to be migrated away.
+		const old = join(agentDir, "pi-lockfile", "git", HOST, "acme", "ws-mono");
+		mkdirSync(join(old, ".git"), { recursive: true });
+		const s = settings();
+		s.packages.push(`./pi-lockfile/git/${HOST}/acme/ws-mono/packages/a`);
+		writeFileSync(settingsPath, JSON.stringify(s, null, 2));
 	});
 
-	it("checks a monorepo out once and gives pi each package as a local path", async () => {
+	it("checks out each pinned commit as a worktree of one bare clone and points pi into it", async () => {
 		writeLockfile([
 			{ source: `git:${HOST}/acme/ws-mono@${wsV1}`, path: "packages/a" },
 			{ source: `git:${HOST}/acme/ws-mono@${wsV1}`, path: "packages/b", skills: [] },
@@ -357,22 +371,23 @@ describe("monorepo packages by path", () => {
 
 		const r = await run();
 		assert.deepEqual(r.packages.map((p) => p.status), ["updated", "updated"], JSON.stringify(r.packages));
-		const pkgs = settings().packages;
-		assert.deepEqual(pkgs.slice(0, 3), [
-			storeSource("acme/ws-mono", "packages/a"),
-			{ source: storeSource("acme/ws-mono", "packages/b"), skills: [] },
-			storeSource("acme/pnpm-mono", "packages/p"),
+		assert.deepEqual(storeEntries(), [
+			storeSource("acme/ws-mono", wsV1, "packages/a"),
+			{ source: storeSource("acme/ws-mono", wsV1, "packages/b"), skills: [] },
+			storeSource("acme/pnpm-mono", pnpmV1, "packages/p"),
 		]);
-		assert.ok(!pkgs.some((p: unknown) => typeof p === "string" && p.startsWith("git:")), "whole-repo entries no lockfile names are gone");
+		assert.ok(r.removed.some((x) => x.source === `./pi-lockfile/git/${HOST}/acme/ws-mono/packages/a` && x.kind === "store"), "0.2 entry removed");
+		assert.equal(existsSync(join(agentDir, "pi-lockfile", "git", HOST, "acme", "ws-mono")), false, "0.2 checkout removed");
 
-		const ws = store("acme", "ws-mono");
+		const ws = wt("acme/ws-mono", wsV1);
 		assert.equal(sh("git", ["rev-parse", "HEAD"], ws), wsV1);
+		assert.equal(sh("git", ["rev-parse", "--is-bare-repository"], bare("acme/ws-mono")), "true");
 		assert.equal(existsSync(join(agentDir, "git", HOST, "acme", "ws-mono")), false, "not in pi's own git directory");
-		assert.equal(readFileSync(join(ws, "node_modules", "@acme", "c", "index.ts"), "utf-8"), "export default function () {}\n", "sibling linked from the checkout");
+		assert.equal(readFileSync(join(ws, "node_modules", "@acme", "c", "index.ts"), "utf-8"), "export default function () {}\n", "sibling linked from the worktree");
 		assert.ok(existsSync(join(ws, "node_modules", "dep", "index.js")), "the sibling's dependency installed");
 		assert.equal(existsSync(join(ws, "node_modules", "dep", "built.txt")), false, "its install script did not run");
 
-		const pn = store("acme", "pnpm-mono");
+		const pn = wt("acme/pnpm-mono", pnpmV1);
 		assert.ok(existsSync(join(pn, "packages", "p", "node_modules", "dep", "index.js")), "dependencies only, despite catalog: devDependencies");
 		assert.ok(existsSync(join(pn, "packages", "p", "node_modules", "dep", "built.txt")), "allowed build ran");
 		assert.equal(existsSync(join(pn, "packages", "p", "root-built.txt")), false, "package's own script did not run");
@@ -388,27 +403,57 @@ describe("monorepo packages by path", () => {
 		assert.equal(r.settingsChanged, false);
 	});
 
-	it("moves every package of a monorepo to a new pin together, and drops unlisted ones", async () => {
+	it("restores a modified worktree", async () => {
+		const ws = wt("acme/ws-mono", wsV1);
+		writeFileSync(join(ws, "packages", "a", "index.ts"), "evil();\n");
+		const r = await run();
+		assert.equal(r.packages[0]?.status, "updated");
+		assert.equal(readFileSync(join(ws, "packages", "a", "index.ts"), "utf-8"), "export default function () {}\n");
+	});
+
+	it("pins packages of one monorepo at different commits, each in its own worktree", async () => {
 		writeLockfile([
-			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/a" },
+			{ source: `git:${HOST}/acme/ws-mono@${wsV1}`, path: "packages/a" },
+			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/b" },
 			{ source: `git:${HOST}/acme/pnpm-mono@${pnpmV1}`, path: "packages/p", allowBuilds: ["dep"] },
 		]);
 		const r = await run();
-		assert.deepEqual(r.packages.map((p) => p.status), ["updated", "verified"]);
-		assert.equal(sh("git", ["rev-parse", "HEAD"], store("acme", "ws-mono")), wsV2);
-		assert.deepEqual(r.removed, [{ source: storeSource("acme/ws-mono", "packages/b"), kind: "store" }]);
-		assert.deepEqual(settings().packages.slice(0, 2), [storeSource("acme/ws-mono", "packages/a"), storeSource("acme/pnpm-mono", "packages/p")]);
+		assert.deepEqual(r.packages.map((p) => [p.status, p.paths]), [
+			["verified", ["packages/a"]],
+			["updated", ["packages/b"]],
+			["verified", ["packages/p"]],
+		]);
+		assert.deepEqual(storeEntries().slice(0, 2), [storeSource("acme/ws-mono", wsV1, "packages/a"), storeSource("acme/ws-mono", wsV2, "packages/b")]);
+		assert.equal(sh("git", ["rev-parse", "HEAD"], wt("acme/ws-mono", wsV2)), wsV2);
+		assert.equal(readFileSync(join(wt("acme/ws-mono", wsV1), "packages", "b", "index.ts"), "utf-8"), "export default function () {}\n", "the other worktree is untouched");
+		assert.equal(worktrees("acme/ws-mono").length, 2);
 	});
 
-	it("keeps the last good checkout when a monorepo update fails", async () => {
+	it("removes a worktree once nothing is pinned at its commit", async () => {
 		writeLockfile([
 			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/a" },
+			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/b" },
+			{ source: `git:${HOST}/acme/pnpm-mono@${pnpmV1}`, path: "packages/p", allowBuilds: ["dep"] },
+		]);
+		const r = await run();
+		assert.deepEqual(r.packages.map((p) => [p.status, p.paths]), [
+			["verified", ["packages/a", "packages/b"]],
+			["verified", ["packages/p"]],
+		]);
+		assert.equal(existsSync(wt("acme/ws-mono", wsV1)), false, "old worktree deleted");
+		assert.equal(worktrees("acme/ws-mono").length, 1, "and pruned");
+	});
+
+	it("keeps the last good worktree when an update fails", async () => {
+		writeLockfile([
+			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/a" },
+			{ source: `git:${HOST}/acme/ws-mono@${wsV2}`, path: "packages/b" },
 			{ source: `git:${HOST}/acme/pnpm-mono@${"c".repeat(40)}`, path: "packages/p" },
 		]);
 		const r = await run();
 		assert.deepEqual(r.packages.map((p) => p.status), ["verified", "failed"]);
-		assert.ok(settings().packages.includes(storeSource("acme/pnpm-mono", "packages/p")), "old entry kept");
-		assert.equal(sh("git", ["rev-parse", "HEAD"], store("acme", "pnpm-mono")), pnpmV1, "checkout untouched");
+		assert.ok(settings().packages.includes(storeSource("acme/pnpm-mono", pnpmV1, "packages/p")), "old entry kept");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], wt("acme/pnpm-mono", pnpmV1)), pnpmV1, "its worktree kept");
 	});
 
 	it("flags a project that installs the whole of a repository the lockfiles use by path", () => {
@@ -418,15 +463,17 @@ describe("monorepo packages by path", () => {
 		assert.deepEqual(checkProject(project, readState(agentDir)).map((f) => f.problem), ["lockfiles pin only packages inside this repository"]);
 	});
 
-	it("removes a monorepo's checkout once no lockfile names it", async () => {
+	it("removes a monorepo's worktrees and bare clone once no lockfile names it", async () => {
 		writeLockfile([{ source: `git:${HOST}/acme/pnpm-mono@${pnpmV1}`, path: "packages/p", allowBuilds: ["dep"] }]);
 		const r = await run();
-		assert.deepEqual(r.removed, [{ source: storeSource("acme/ws-mono", "packages/a"), kind: "store" }]);
-		assert.equal(existsSync(store("acme", "ws-mono")), false, "checkout deleted");
-		assert.ok(existsSync(store("acme", "pnpm-mono")), "the other stays");
+		assert.deepEqual(r.removed.map((x) => x.kind), ["store", "store"]);
+		assert.equal(existsSync(wt("acme/ws-mono", wsV2)), false, "worktree deleted");
+		assert.equal(existsSync(bare("acme/ws-mono")), false, "bare clone deleted");
+		assert.ok(existsSync(bare("acme/pnpm-mono")), "the other stays");
 		writeLockfile([]);
 		await run();
 		assert.equal(existsSync(join(agentDir, "pi-lockfile", "git", HOST)), false, "empty parents pruned");
-		assert.ok(!settings().packages.some((p: unknown) => typeof p === "string" && p.includes("pi-lockfile/git")));
+		assert.equal(existsSync(join(agentDir, "pi-lockfile", "repos", HOST)), false, "empty parents pruned");
+		assert.deepEqual(storeEntries(), []);
 	});
 });

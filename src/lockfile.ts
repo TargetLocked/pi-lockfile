@@ -6,12 +6,11 @@
  * fails and nothing is applied.
  *
  * An entry either installs a whole repository (pi's own git package handling), or, with
- * `path`, one package inside a monorepo. pi-lockfile keeps one checkout per monorepo, so
- * every `path` entry of a repository must pin the same commit, and a repository is
- * either installed whole or by paths, never both.
+ * `path`, one package inside a monorepo, pinned on its own. A repository is either
+ * installed whole or by paths, never both.
  */
 
-import { type GitSource, identityOf, isCommitSha, parseGitSource, parseSubdir, STORE_DIR } from "./source.ts";
+import { type GitSource, identityOf, isCommitSha, parseGitSource, parseSubdir, STORE_DIR, worktreeNameOf } from "./source.ts";
 
 export const LOCKFILE_VERSION = 1;
 
@@ -160,10 +159,7 @@ export function mergeLockfiles(lockfiles: ParsedLockfile[]): LockfileEntry[] {
 	return merged;
 }
 
-/**
- * Rules that span entries of one repository: whole or by paths, never both, and all
- * paths at one ref (they share a checkout).
- */
+/** A repository is locked whole or by `path`, never both. */
 function repositoryProblems(entries: LockfileEntry[], merged = false): string[] {
 	const byRepo = new Map<string, LockfileEntry[]>();
 	for (const e of entries) {
@@ -172,15 +168,9 @@ function repositoryProblems(entries: LockfileEntry[], merged = false): string[] 
 	}
 	const problems: string[] = [];
 	for (const [id, group] of byRepo) {
-		const whole = group.filter((e) => e.path === undefined);
-		const paths = group.filter((e) => e.path !== undefined);
-		const from = (list: LockfileEntry[]) => (merged ? ` (${[...new Set(list.map((e) => e.origin))].join(", ")})` : "");
-		if (whole.length > 0 && paths.length > 0) {
-			problems.push(`${id} is listed both whole and by "path"${from(group)}; use one or the other`);
-		}
-		const refs = [...new Set(paths.map((e) => e.source.ref ?? ""))];
-		if (refs.length > 1) {
-			problems.push(`${id}: every "path" entry of a repository must pin the same commit, found ${refs.map((r) => r || "(default branch)").join(", ")}${from(paths)}`);
+		const from = merged ? ` (${[...new Set(group.map((e) => e.origin))].join(", ")})` : "";
+		if (group.some((e) => e.path === undefined) && group.some((e) => e.path !== undefined)) {
+			problems.push(`${id} is listed both whole and by "path"${from}; use one or the other`);
 		}
 	}
 	return problems;
@@ -197,19 +187,24 @@ export function entryKeyOf(entry: LockfileEntry): string {
 
 /**
  * The `packages` entry pi should see for a lockfile entry. A `path` entry becomes a local
- * path into pi-lockfile's own checkout, relative to the agent directory (pi resolves user
- * scope local paths from there and loads them in place).
+ * path into the worktree pi-lockfile keeps for its commit, relative to the agent
+ * directory (pi resolves user scope local paths from there and loads them in place), so
+ * it needs the commit the entry resolved to.
  */
-export function toSettingsEntry(entry: LockfileEntry): string | { source: string; [key: string]: unknown } {
-	const source = entry.path === undefined ? entry.source.raw : storeSettingsSourceOf(entry.source, entry.path);
+export function toSettingsEntry(entry: LockfileEntry, commit?: string): string | { source: string; [key: string]: unknown } {
+	let source = entry.source.raw;
+	if (entry.path !== undefined) {
+		if (!commit) throw new Error(`${entryKeyOf(entry)}: no commit to point pi at`);
+		source = storeSettingsSourceOf(entry.source, commit, entry.path);
+	}
 	const hasFilters = Object.keys(entry.filters).length > 0;
 	if (!hasFilters) return source;
 	return { source, ...entry.filters };
 }
 
-/** `./pi-lockfile/git/<host>/<owner>/<repo>/<path>`, always with forward slashes. */
-export function storeSettingsSourceOf(source: GitSource, path: string): string {
-	return `./${STORE_DIR}/${source.host}/${source.path}/${path}`;
+/** `./pi-lockfile/git/<host>/<owner>/<repo>@<commit 12>/<path>`, always with forward slashes. */
+export function storeSettingsSourceOf(source: GitSource, commit: string, path: string): string {
+	return `./${STORE_DIR}/${source.host}/${worktreeNameOf(source, commit)}/${path}`;
 }
 
 function sameEntry(a: LockfileEntry, b: LockfileEntry): boolean {

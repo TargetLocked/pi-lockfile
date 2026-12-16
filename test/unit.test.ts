@@ -101,8 +101,9 @@ describe("parseLockfile", () => {
 			]),
 			"l",
 		);
-		assert.equal(toSettingsEntry(entries[0]!), "./pi-lockfile/git/github.com/a/mono/packages/x");
-		assert.deepEqual(toSettingsEntry(entries[1]!), { source: "./pi-lockfile/git/github.com/a/mono/packages/y", extensions: ["src/index.ts"] });
+		assert.equal(toSettingsEntry(entries[0]!, SHA1), "./pi-lockfile/git/github.com/a/mono@aaaaaaaaaaaa/packages/x");
+		assert.deepEqual(toSettingsEntry(entries[1]!, SHA1), { source: "./pi-lockfile/git/github.com/a/mono@aaaaaaaaaaaa/packages/y", extensions: ["src/index.ts"] });
+		assert.throws(() => toSettingsEntry(entries[0]!), /no commit/);
 	});
 
 	for (const bad of ["", "/abs", "../up", "a/../b", "a//b", "a/", "./a", ".git/x", "a\\b", 3]) {
@@ -111,18 +112,15 @@ describe("parseLockfile", () => {
 		});
 	}
 
-	it("requires one commit per monorepo, and whole or by path but not both", () => {
-		assert.throws(
-			() =>
-				parseLockfile(
-					lockfile([
-						{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" },
-						{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" },
-					]),
-					"l",
-				),
-			/must pin the same commit/,
+	it("pins each package of a monorepo on its own, but a repository is whole or by path, not both", () => {
+		const { entries } = parseLockfile(
+			lockfile([
+				{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" },
+				{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" },
+			]),
+			"l",
 		);
+		assert.equal(entries.length, 2);
 		assert.throws(
 			() => parseLockfile(lockfile([{ source: `git:github.com/a/mono@${SHA1}` }, { source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]), "l"),
 			/both whole and by "path"/,
@@ -160,19 +158,27 @@ describe("mergeLockfiles", () => {
 			/lockfiles disagree/,
 		);
 	});
-	it("unions the packages of a monorepo across lockfiles, at one commit", () => {
+	it("unions the packages of a monorepo across lockfiles", () => {
 		const merged = mergeLockfiles([
 			l("base", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]),
 			l("laptop", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/y" }]),
 		]);
 		assert.deepEqual(merged.map((e) => e.path), ["packages/x", "packages/y"]);
+		assert.equal(
+			mergeLockfiles([
+				l("base", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]),
+				l("laptop", [{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" }]),
+			]).length,
+			2,
+			"different commits for different packages",
+		);
 		assert.throws(
 			() =>
 				mergeLockfiles([
 					l("base", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]),
-					l("laptop", [{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" }]),
+					l("laptop", [{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/x" }]),
 				]),
-			/lockfiles disagree.*same commit.*\(base, laptop\)/s,
+			/lockfiles disagree/,
 		);
 		assert.throws(
 			() => mergeLockfiles([l("base", [{ source: `git:github.com/a/mono@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/y" }])]),
