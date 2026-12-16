@@ -205,6 +205,20 @@ describe("sync", () => {
 		assert.equal(existsSync(join(agentDir, "git", HOST, "acme", "pi-tools.lockfile-staging")), false, "staging cleaned up");
 	});
 
+	it("installs from a SHA-256 repository", async () => {
+		const dir = join(upstream, HOST, "me", "sha256-ext");
+		mkdirSync(dir, { recursive: true });
+		sh("git", ["init", "-q", "-b", "main", "--object-format=sha256", dir]);
+		writeFileSync(join(dir, "index.ts"), "export default function () {}\n");
+		const sha = commitAll(dir, "sha256 1");
+		assert.equal(sha.length, 64);
+		const keep = settings().packages[0];
+		writeLockfile([keep, { source: `git:${HOST}/me/sha256-ext@${sha}` }]);
+		const r = await run();
+		assert.equal(statusOf(r, "me/sha256-ext"), "updated");
+		assert.equal(sh("git", ["rev-parse", "HEAD"], join(agentDir, "git", HOST, "me", "sha256-ext")), sha);
+	});
+
 	it("applies nothing when lockfiles disagree", async () => {
 		const second = join(root, "lockfiles", "laptop.json");
 		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}` }], second);

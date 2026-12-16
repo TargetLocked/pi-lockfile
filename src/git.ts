@@ -67,7 +67,9 @@ export async function remoteTip(url: string, ref: string | undefined): Promise<s
 export async function freshCheckout(dir: string, url: string, sha: string): Promise<void> {
 	if (existsSync(dir)) throw new Error(`${dir} already exists`);
 	mkdirSync(dir, { recursive: true });
-	await git(["init", "-q", dir]);
+	// The new repository must use the same object format as the remote: a 64-hex commit
+	// id means SHA-256, a 40-hex one SHA-1. A mismatch makes the fetch fail.
+	await git(["init", "-q", `--object-format=${sha.length === 64 ? "sha256" : "sha1"}`, dir]);
 	await git(["remote", "add", "origin", url], dir);
 	try {
 		await git(["fetch", "-q", "--depth", "1", "--no-tags", "origin", sha], dir, 300_000);
