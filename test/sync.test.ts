@@ -219,6 +219,32 @@ describe("sync", () => {
 		assert.equal(sh("git", ["rev-parse", "HEAD"], join(agentDir, "git", HOST, "me", "sha256-ext")), sha);
 	});
 
+	it("installs the dependencies of an npm workspace monorepo from its root lockfile", async () => {
+		const dir = makeRepo("acme/mono");
+		mkdirSync(join(dir, "packages", "a", "src"), { recursive: true });
+		mkdirSync(join(dir, "packages", "b", "src"), { recursive: true });
+		writeFileSync(join(dir, "packages", "a", "dep-1.0.0.tgz"), readFileSync(join(root, "dep-1.0.0.tgz")));
+		writeFileSync(
+			join(dir, "package.json"),
+			JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"], pi: { extensions: ["./packages/a/src/index.ts", "./packages/b/src/index.ts"] } }),
+		);
+		writeFileSync(join(dir, "packages", "a", "package.json"), JSON.stringify({ name: "a", version: "1.0.0", dependencies: { dep: "file:./dep-1.0.0.tgz" } }));
+		writeFileSync(join(dir, "packages", "b", "package.json"), JSON.stringify({ name: "b", version: "1.0.0" }));
+		writeFileSync(join(dir, "packages", "a", "src", "index.ts"), "export default function () {}\n");
+		writeFileSync(join(dir, "packages", "b", "src", "index.ts"), "export default function () {}\n");
+		sh("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], dir);
+		const sha = commitAll(dir, "mono 1");
+		const keep = settings().packages[0];
+		writeLockfile([keep, { source: `git:${HOST}/acme/mono@${sha}`, extensions: ["packages/a/src/index.ts"] }]);
+		const r = await run();
+		assert.equal(statusOf(r, "acme/mono"), "updated");
+		const checkout = join(agentDir, "git", HOST, "acme", "mono");
+		assert.ok(existsSync(join(checkout, "node_modules", "dep", "index.js")), "workspace dependency installed");
+		assert.equal(existsSync(join(checkout, "node_modules", "dep", "built.txt")), false, "its install script did not run");
+		const again = await run();
+		assert.equal(statusOf(again, "acme/mono"), "verified", "nothing missing on the next sync");
+	});
+
 	it("applies nothing when lockfiles disagree", async () => {
 		const second = join(root, "lockfiles", "laptop.json");
 		writeLockfile([{ source: `git:${HOST}/acme/pi-tools@${toolsV1}` }], second);

@@ -8,7 +8,7 @@
  * the dependencies a lockfile names in `allowBuilds` (like pnpm's onlyBuiltDependencies).
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { run } from "./proc.ts";
 
@@ -43,13 +43,50 @@ export function runtimeDependencies(dir: string): string[] {
 	return Object.keys(deps);
 }
 
-/** pi's own test for a git package whose dependencies need installing. */
+/**
+ * Package directories of an npm workspace root (`"workspaces": ["packages/*"]` or
+ * `{"packages": [...]}`). Supports exact paths and a trailing `/*`, which is what pi
+ * package monorepos use; anything fancier is ignored.
+ */
+export function workspaceDirs(dir: string): string[] {
+	const pkgPath = join(dir, "package.json");
+	if (!existsSync(pkgPath)) return [];
+	const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
+	const ws = Array.isArray(pkg?.workspaces) ? pkg.workspaces : Array.isArray(pkg?.workspaces?.packages) ? pkg.workspaces.packages : [];
+	const root = resolve(dir);
+	const out: string[] = [];
+	for (const pattern of ws) {
+		if (typeof pattern !== "string" || pattern.includes("..")) continue;
+		const candidates = pattern.endsWith("/*")
+			? (() => {
+					const parent = resolve(root, pattern.slice(0, -2));
+					return existsSync(parent) ? readdirSync(parent).map((d) => join(parent, d)) : [];
+				})()
+			: [resolve(root, pattern)];
+		for (const c of candidates) {
+			if (c.startsWith(root + sep) && existsSync(join(c, "package.json")) && statSync(c).isDirectory()) out.push(c);
+		}
+	}
+	return out;
+}
+
+/** Whether installing at `dir` would install anything: its own dependencies or its workspaces'. */
+export function needsInstall(dir: string): boolean {
+	return runtimeDependencies(dir).length > 0 || workspaceDirs(dir).some((w) => runtimeDependencies(w).length > 0);
+}
+
+/**
+ * pi's own test for a git package whose dependencies need installing, extended to
+ * workspaces: a workspace's dependency may sit in its own node_modules or be hoisted.
+ */
 export function hasMissingDependencies(dir: string): boolean {
-	const nodeModules = resolve(dir, "node_modules");
-	return runtimeDependencies(dir).some((name) => {
+	const present = (base: string, name: string) => {
+		const nodeModules = resolve(base, "node_modules");
 		const p = resolve(nodeModules, name);
-		return p.startsWith(nodeModules + sep) && !existsSync(p);
-	});
+		return p.startsWith(nodeModules + sep) && existsSync(p);
+	};
+	if (runtimeDependencies(dir).some((name) => !present(dir, name))) return true;
+	return workspaceDirs(dir).some((w) => runtimeDependencies(w).some((name) => !present(w, name) && !present(dir, name)));
 }
 
 function installArgs(pm: PackageManagerName, hasPackageLock: boolean): string[] {
@@ -83,7 +120,7 @@ export interface InstallResult {
 }
 
 export async function installDependencies(dir: string, npm: NpmCommand, allowBuilds: string[]): Promise<InstallResult> {
-	if (runtimeDependencies(dir).length === 0) {
+	if (!needsInstall(dir)) {
 		if (allowBuilds.length > 0) throw new Error(`allowBuilds is set but ${dir} declares no dependencies`);
 		return { ran: false, usedPackageLock: false, built: [] };
 	}
