@@ -6,9 +6,18 @@
  * dependency's run. pi-lockfile installs with the same arguments plus `--ignore-scripts`,
  * uses `npm ci` when the package ships a package-lock.json, and then runs the scripts of only
  * the dependencies a lockfile names in `allowBuilds` (like pnpm's onlyBuiltDependencies).
+ *
+ * Packages inside a monorepo (`path` entries) are installed one of two ways:
+ * - a member of the root's npm workspaces: `npm ci -w <path>` at the root, so transitive
+ *   versions come from the root package-lock.json and sibling workspace packages are
+ *   linked from the same checkout, i.e. the audited commit;
+ * - anything else (for example a pnpm monorepo): only the package's runtime
+ *   `dependencies` are installed into its own node_modules. Its package.json is not
+ *   handed to npm, because devDependencies there often use pnpm-only specifiers
+ *   (`catalog:`, `workspace:`) that npm rejects even with --omit=dev.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { run } from "./proc.ts";
 
@@ -35,12 +44,15 @@ export function resolveNpmCommand(setting: unknown): NpmCommand {
 }
 
 export function runtimeDependencies(dir: string): string[] {
+	return Object.keys(dependencySpecs(dir).dependencies ?? {});
+}
+
+function dependencySpecs(dir: string): { name?: string; dependencies?: Record<string, string>; optionalDependencies?: Record<string, string> } {
 	const pkgPath = join(dir, "package.json");
-	if (!existsSync(pkgPath)) return [];
+	if (!existsSync(pkgPath)) return {};
 	const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
-	const deps = pkg?.dependencies;
-	if (!deps || typeof deps !== "object" || Array.isArray(deps)) return [];
-	return Object.keys(deps);
+	const pick = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : undefined);
+	return { name: typeof pkg?.name === "string" ? pkg.name : undefined, dependencies: pick(pkg?.dependencies), optionalDependencies: pick(pkg?.optionalDependencies) };
 }
 
 /**
@@ -80,13 +92,8 @@ export function needsInstall(dir: string): boolean {
  * workspaces: a workspace's dependency may sit in its own node_modules or be hoisted.
  */
 export function hasMissingDependencies(dir: string): boolean {
-	const present = (base: string, name: string) => {
-		const nodeModules = resolve(base, "node_modules");
-		const p = resolve(nodeModules, name);
-		return p.startsWith(nodeModules + sep) && existsSync(p);
-	};
-	if (runtimeDependencies(dir).some((name) => !present(dir, name))) return true;
-	return workspaceDirs(dir).some((w) => runtimeDependencies(w).some((name) => !present(w, name) && !present(dir, name)));
+	if (runtimeDependencies(dir).some((name) => !presentIn(dir, name))) return true;
+	return workspaceDirs(dir).some((w) => runtimeDependencies(w).some((name) => !presentIn(w, name) && !presentIn(dir, name)));
 }
 
 function installArgs(pm: PackageManagerName, hasPackageLock: boolean): string[] {
@@ -125,26 +132,166 @@ export async function installDependencies(dir: string, npm: NpmCommand, allowBui
 		return { ran: false, usedPackageLock: false, built: [] };
 	}
 	const hasPackageLock = packageLockFor(npm.name, dir);
+	await runInstall(dir, npm, hasPackageLock);
+	await runAllowedBuilds([dir], npm, allowBuilds);
+	return { ran: true, usedPackageLock: hasPackageLock, built: [...allowBuilds] };
+}
+
+async function runInstall(dir: string, npm: NpmCommand, hasPackageLock: boolean, extra: string[] = []): Promise<void> {
 	const prefix = npm.args.filter((a) => a !== "--ignore-scripts");
-	await run(npm.command, [...prefix, ...installArgs(npm.name, hasPackageLock)], {
+	await run(npm.command, [...prefix, ...installArgs(npm.name, hasPackageLock), ...extra], {
 		cwd: dir,
 		env: { npm_config_ignore_scripts: "true", npm_config_fund: "false", npm_config_audit: "false" },
 		timeoutMs: 600_000,
 	});
-	if (allowBuilds.length > 0) {
-		if (npm.name === "bun") throw new Error("allowBuilds is not supported with bun");
-		for (const name of allowBuilds) {
-			if (!existsSync(join(dir, "node_modules", ...name.split("/")))) {
-				throw new Error(`allowBuilds names ${name}, which is not installed in ${dir}`);
-			}
-		}
-		await run(npm.command, [...prefix, "rebuild", ...allowBuilds], {
+}
+
+/** Run the install scripts of the named dependencies, each in the directory it was installed under. */
+async function runAllowedBuilds(dirs: string[], npm: NpmCommand, allowBuilds: string[]): Promise<void> {
+	if (allowBuilds.length === 0) return;
+	if (npm.name === "bun") throw new Error("allowBuilds is not supported with bun");
+	const prefix = npm.args.filter((a) => a !== "--ignore-scripts");
+	const byDir = new Map<string, string[]>();
+	for (const name of allowBuilds) {
+		const dir = dirs.find((d) => existsSync(join(d, "node_modules", ...name.split("/"))));
+		if (!dir) throw new Error(`allowBuilds names ${name}, which is not installed in ${dirs.join(" or ")}`);
+		byDir.set(dir, [...(byDir.get(dir) ?? []), name]);
+	}
+	for (const [dir, names] of byDir) {
+		await run(npm.command, [...prefix, "rebuild", ...names], {
 			cwd: dir,
 			env: { npm_config_ignore_scripts: "false" },
 			timeoutMs: 600_000,
 		});
 	}
-	return { ran: true, usedPackageLock: hasPackageLock, built: [...allowBuilds] };
+}
+
+// ---------- packages inside a monorepo (`path` entries) ----------
+
+export interface SubdirLayout {
+	/** Paths that are members of the root's npm workspaces. */
+	workspace: string[];
+	/** Paths installed on their own. */
+	standalone: string[];
+}
+
+export function subdirLayout(root: string, paths: string[]): SubdirLayout {
+	const members = new Set(workspaceDirs(root).map((d) => resolve(d)));
+	const workspace = paths.filter((p) => members.has(resolve(root, p)));
+	return { workspace, standalone: paths.filter((p) => !workspace.includes(p)) };
+}
+
+/**
+ * The workspace members `paths` pull in through `dependencies` and `optionalDependencies`
+ * on sibling package names, themselves included. npm links these from the checkout.
+ */
+export function workspaceClosure(root: string, paths: string[]): string[] {
+	const byName = new Map<string, string>();
+	for (const dir of workspaceDirs(root)) {
+		const name = dependencySpecs(dir).name;
+		if (name) byName.set(name, dir);
+	}
+	const seen = new Set<string>();
+	const queue = paths.map((p) => resolve(root, p));
+	while (queue.length > 0) {
+		const dir = queue.shift()!;
+		if (seen.has(dir)) continue;
+		seen.add(dir);
+		const specs = dependencySpecs(dir);
+		for (const name of [...Object.keys(specs.dependencies ?? {}), ...Object.keys(specs.optionalDependencies ?? {})]) {
+			const sibling = byName.get(name);
+			if (sibling && !seen.has(sibling)) queue.push(sibling);
+		}
+	}
+	return [...seen];
+}
+
+function presentIn(base: string, name: string): boolean {
+	const nodeModules = resolve(base, "node_modules");
+	const p = resolve(nodeModules, name);
+	return p.startsWith(nodeModules + sep) && existsSync(p);
+}
+
+export function subdirNeedsInstall(root: string, paths: string[]): boolean {
+	return paths.some((p) => runtimeDependencies(resolve(root, p)).length > 0);
+}
+
+export function hasMissingSubdirDependencies(root: string, paths: string[]): boolean {
+	const { workspace, standalone } = subdirLayout(root, paths);
+	const missingAt = (dir: string, alsoRoot: boolean) =>
+		runtimeDependencies(dir).some((name) => !presentIn(dir, name) && !(alsoRoot && presentIn(root, name)));
+	if (workspace.length > 0 && workspaceClosure(root, workspace).some((dir) => missingAt(dir, true))) return true;
+	return standalone.some((p) => missingAt(resolve(root, p), false));
+}
+
+const DEPS_ONLY_DIR = ".pi-lockfile-deps";
+
+/** `file:` specs are relative to the package; make them absolute for an install elsewhere. */
+function rebase(deps: Record<string, string> | undefined, dir: string): Record<string, string> | undefined {
+	if (!deps) return undefined;
+	return Object.fromEntries(
+		Object.entries(deps).map(([name, spec]) => {
+			const m = typeof spec === "string" ? spec.match(/^file:(.+)$/) : null;
+			return [name, m && !m[1]!.startsWith("/") ? `file:${resolve(dir, m[1]!)}` : spec];
+		}),
+	);
+}
+
+/** Install what the packages at `paths` inside the checkout at `root` need at runtime. */
+export async function installSubdirDependencies(root: string, paths: string[], npm: NpmCommand, allowBuilds: string[]): Promise<InstallResult> {
+	if (!subdirNeedsInstall(root, paths)) {
+		if (allowBuilds.length > 0) throw new Error(`allowBuilds is set but ${paths.join(", ")} declare no dependencies`);
+		return { ran: false, usedPackageLock: false, built: [] };
+	}
+	const { workspace, standalone } = subdirLayout(root, paths);
+	let usedPackageLock = false;
+	const dirs: string[] = [];
+	if (workspace.some((p) => runtimeDependencies(resolve(root, p)).length > 0)) {
+		if (npm.name !== "npm") {
+			throw new Error(`${workspace.join(", ")} are npm workspace packages, which pi-lockfile installs with npm, but npmCommand runs ${npm.name}`);
+		}
+		usedPackageLock = packageLockFor("npm", root);
+		await runInstall(root, npm, usedPackageLock, workspace.flatMap((p) => ["--workspace", p]));
+		dirs.push(root, ...workspace.map((p) => resolve(root, p)));
+	}
+	for (const p of standalone) {
+		const dir = resolve(root, p);
+		const specs = dependencySpecs(dir);
+		if (Object.keys(specs.dependencies ?? {}).length === 0) continue;
+		if (packageLockFor(npm.name, dir)) {
+			await runInstall(dir, npm, true);
+			usedPackageLock = true;
+		} else {
+			await installDependenciesOnly(root, dir, specs, npm);
+		}
+		dirs.push(dir);
+	}
+	await runAllowedBuilds(dirs, npm, allowBuilds);
+	return { ran: true, usedPackageLock, built: [...allowBuilds] };
+}
+
+/** Install only `dependencies` and `optionalDependencies` of the package at `dir` into dir/node_modules. */
+async function installDependenciesOnly(root: string, dir: string, specs: ReturnType<typeof dependencySpecs>, npm: NpmCommand): Promise<void> {
+	// Inside the checkout (untracked, removed afterwards), so node_modules can be renamed into place.
+	const work = join(root, DEPS_ONLY_DIR);
+	rmSync(work, { recursive: true, force: true });
+	mkdirSync(work, { recursive: true });
+	try {
+		const manifest = {
+			name: "pi-lockfile-deps",
+			version: "0.0.0",
+			private: true,
+			dependencies: rebase(specs.dependencies, dir),
+			optionalDependencies: rebase(specs.optionalDependencies, dir),
+		};
+		writeFileSync(join(work, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+		await runInstall(work, npm, false);
+		const target = join(dir, "node_modules");
+		rmSync(target, { recursive: true, force: true });
+		if (existsSync(join(work, "node_modules"))) renameSync(join(work, "node_modules"), target);
+	} finally {
+		rmSync(work, { recursive: true, force: true });
+	}
 }
 
 export async function uninstallNpmPackage(agentDir: string, name: string, npm: NpmCommand): Promise<void> {

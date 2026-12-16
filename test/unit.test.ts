@@ -92,6 +92,53 @@ describe("parseLockfile", () => {
 		assert.equal(toSettingsEntry(entries[0]!), `git:github.com/a/b@${SHA1}`);
 		assert.deepEqual(toSettingsEntry(entries[1]!), { source: `git:github.com/a/c@${SHA1}`, skills: [] });
 	});
+
+	it("accepts packages inside a monorepo by path, and points pi into pi-lockfile's checkout", () => {
+		const { entries } = parseLockfile(
+			lockfile([
+				{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" },
+				{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/y", extensions: ["src/index.ts"] },
+			]),
+			"l",
+		);
+		assert.equal(toSettingsEntry(entries[0]!), "./pi-lockfile/git/github.com/a/mono/packages/x");
+		assert.deepEqual(toSettingsEntry(entries[1]!), { source: "./pi-lockfile/git/github.com/a/mono/packages/y", extensions: ["src/index.ts"] });
+	});
+
+	for (const bad of ["", "/abs", "../up", "a/../b", "a//b", "a/", "./a", ".git/x", "a\\b", 3]) {
+		it(`rejects path ${JSON.stringify(bad)}`, () => {
+			assert.throws(() => parseLockfile(lockfile([{ source: `git:github.com/a/mono@${SHA1}`, path: bad }]), "l"), /"path"/);
+		});
+	}
+
+	it("requires one commit per monorepo, and whole or by path but not both", () => {
+		assert.throws(
+			() =>
+				parseLockfile(
+					lockfile([
+						{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" },
+						{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" },
+					]),
+					"l",
+				),
+			/must pin the same commit/,
+		);
+		assert.throws(
+			() => parseLockfile(lockfile([{ source: `git:github.com/a/mono@${SHA1}` }, { source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]), "l"),
+			/both whole and by "path"/,
+		);
+		assert.throws(
+			() =>
+				parseLockfile(
+					lockfile([
+						{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" },
+						{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x", skills: [] },
+					]),
+					"l",
+				),
+			/github.com\/a\/mono\/\/packages\/x appears more than once/,
+		);
+	});
 });
 
 describe("mergeLockfiles", () => {
@@ -111,6 +158,25 @@ describe("mergeLockfiles", () => {
 		assert.throws(
 			() => mergeLockfiles([l("base", [{ source: `git:github.com/a/b@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/b@${SHA1}`, skills: [] }])]),
 			/lockfiles disagree/,
+		);
+	});
+	it("unions the packages of a monorepo across lockfiles, at one commit", () => {
+		const merged = mergeLockfiles([
+			l("base", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]),
+			l("laptop", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/y" }]),
+		]);
+		assert.deepEqual(merged.map((e) => e.path), ["packages/x", "packages/y"]);
+		assert.throws(
+			() =>
+				mergeLockfiles([
+					l("base", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/x" }]),
+					l("laptop", [{ source: `git:github.com/a/mono@${SHA2}`, path: "packages/y" }]),
+				]),
+			/lockfiles disagree.*same commit.*\(base, laptop\)/s,
+		);
+		assert.throws(
+			() => mergeLockfiles([l("base", [{ source: `git:github.com/a/mono@${SHA1}` }]), l("laptop", [{ source: `git:github.com/a/mono@${SHA1}`, path: "packages/y" }])]),
+			/both whole and by "path"/,
 		);
 	});
 });
@@ -146,6 +212,19 @@ describe("planPackages", () => {
 			"github.com/me/pi-lockfile",
 		);
 		assert.deepEqual(plan.next, ["git:github.com/me/pi-lockfile@2", "git:github.com/a/b@1"]);
+	});
+	it("owns local paths into the store, and only those", () => {
+		const store = "./pi-lockfile/git/github.com/a/mono";
+		const keyOf = (s: string) => (s.startsWith("./pi-lockfile/git/") ? `github.com/a/mono//${s.slice(store.length + 1)}` : undefined);
+		const plan = planPackages(
+			[`${store}/packages/x`, `${store}/packages/gone`, "./dev-ext"],
+			[{ identity: "github.com/a/mono//packages/x", entry: { source: `${store}/packages/x`, skills: [] } }],
+			undefined,
+			keyOf,
+		);
+		assert.deepEqual(plan.next, [{ source: `${store}/packages/x`, skills: [] }, "./dev-ext"]);
+		assert.deepEqual(plan.removed.map((r) => [r.kind, r.identity]), [["store", "github.com/a/mono//packages/gone"]]);
+		assert.deepEqual(plan.keptLocal, ["./dev-ext"]);
 	});
 });
 
