@@ -5,18 +5,20 @@
  * 2. For each locked repository, make sure its checkout is the pinned commit, clean, and has
  *    its dependencies (installed without lifecycle scripts). Changed checkouts are built in
  *    a staging directory and swapped in, so a failure never leaves a half-updated checkout.
- *    A whole repository is checked out where pi keeps git packages (`<agentDir>/git`); a
- *    monorepo whose packages are listed by `path` is checked out once in pi-lockfile's own
- *    store (`<agentDir>/pi-lockfile/git`), and pi gets each package as a local path into it.
+ *    A whole repository is checked out where pi keeps git packages (`<agentDir>/git`). For
+ *    packages listed by `path`, pi-lockfile keeps one bare clone per repository
+ *    (`<agentDir>/pi-lockfile/repos`) and one worktree per pinned commit
+ *    (`<agentDir>/pi-lockfile/git/<host>/<owner>/<repo>@<commit 12>`); packages pinned at
+ *    the same commit share it, and pi gets each package as a local path into its worktree.
  * 3. Under pi's settings lock, rewrite `packages`: lockfile entries, our own entry, local paths.
- *    Every other npm or git entry is removed, and so is its checkout; so is every store
- *    checkout no lockfile names any more.
+ *    Every other npm or git entry is removed, and so is its checkout; so is every worktree
+ *    and bare clone no entry uses any more.
  *
  * A package that fails to update keeps its current settings entry and checkout (keep the
  * last good state), and the rest of the sync, revocations included, still applies.
  */
 
-import { existsSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { type ClientConfig, expandHome, loadConfig, loadLockfiles, type LoadLockfilesOptions, stateDirOf } from "./config.ts";
 import {
@@ -27,7 +29,7 @@ import {
 	resolveNpmCommand,
 	uninstallNpmPackage,
 } from "./deps.ts";
-import { freshCheckout, headOf, isDirty, originOf, remoteTip } from "./git.ts";
+import { addWorktree, commonDirOf, ensureBareRepo, ensureCommit, freshCheckout, headOf, isDirty, moveWorktree, originOf, pruneWorktrees, remoteTip } from "./git.ts";
 import { entryKeyOf, type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
 import {
 	planNpmCommand,
@@ -47,8 +49,11 @@ import {
 	identityOf,
 	insideRoot,
 	isCommitSha,
+	parseStorePath,
+	REPOS_DIR,
 	STORE_DIR,
-	storeCheckoutPathOf,
+	storeRepoPathOf,
+	storeWorktreePathOf,
 } from "./source.ts";
 
 export interface SyncOptions extends LoadLockfilesOptions {
@@ -89,27 +94,64 @@ export interface AppliedState {
 	packages: { identity: string; source: string; commit: string; path?: string }[];
 }
 
-/** What gets checked out: a whole repository, or one monorepo with the packages used from it. */
-type Unit = { kind: "repo"; entry: LockfileEntry } | { kind: "paths"; source: GitSource; entries: LockfileEntry[] };
+/**
+ * What gets checked out: a whole repository, or one commit of a monorepo with the
+ * packages pinned at it. `commit` is filled in once the entries' ref is resolved.
+ */
+type Unit = { kind: "repo"; entry: LockfileEntry } | { kind: "worktree"; source: GitSource; commit?: string; entries: LockfileEntry[] };
 
+/** Whole repositories as they are; `path` entries grouped by repository and ref. */
 function unitsOf(entries: LockfileEntry[]): Unit[] {
 	const units: Unit[] = [];
-	const groups = new Map<string, Extract<Unit, { kind: "paths" }>>();
+	const groups = new Map<string, Extract<Unit, { kind: "worktree" }>>();
 	for (const entry of entries) {
 		if (entry.path === undefined) {
 			units.push({ kind: "repo", entry });
 			continue;
 		}
-		const id = identityOf(entry.source);
+		const id = `${identityOf(entry.source)}@${entry.source.ref ?? ""}`;
 		const group = groups.get(id);
 		if (group) group.entries.push(entry);
 		else {
-			const unit = { kind: "paths" as const, source: entry.source, entries: [entry] };
+			const unit = { kind: "worktree" as const, source: entry.source, entries: [entry] };
 			groups.set(id, unit);
 			units.push(unit);
 		}
 	}
 	return units;
+}
+
+/**
+ * Resolve each worktree unit's ref to a commit (branches: the remote tip, once per ref)
+ * and merge units of one repository that land on the same commit. A unit whose ref
+ * cannot be resolved keeps no commit and fails in ensureUnit.
+ */
+async function resolveUnits(units: Unit[], opts: SyncOptions): Promise<{ units: Unit[]; errors: Map<Unit, Error> }> {
+	const errors = new Map<Unit, Error>();
+	const out: Unit[] = [];
+	const byCommit = new Map<string, Extract<Unit, { kind: "worktree" }>>();
+	for (const unit of units) {
+		if (unit.kind === "repo") {
+			out.push(unit);
+			continue;
+		}
+		try {
+			const url = opts.cloneUrl ? opts.cloneUrl(unit.source) : cloneUrlOf(unit.source);
+			unit.commit = isCommitSha(unit.source.ref) ? unit.source.ref! : await remoteTip(url, unit.source.ref);
+		} catch (err) {
+			errors.set(unit, err as Error);
+			out.push(unit);
+			continue;
+		}
+		const key = `${identityOf(unit.source)}@${unit.commit}`;
+		const same = byCommit.get(key);
+		if (same) same.entries.push(...unit.entries);
+		else {
+			byCommit.set(key, unit);
+			out.push(unit);
+		}
+	}
+	return { units: out, errors };
 }
 
 export async function sync(opts: SyncOptions): Promise<SyncReport> {
@@ -160,33 +202,36 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 
 	const desired: { identity: string; entry: SettingsPackage }[] = [];
 	const state: AppliedState = { appliedAt: new Date().toISOString(), packages: [] };
-	const units = unitsOf(entries);
-	const store = storeOf(agentDir, units);
+	const { units, errors: resolveErrors } = await resolveUnits(unitsOf(entries), opts);
+	const store = storeOf(agentDir);
 
 	for (const unit of units) {
 		const source = unit.kind === "repo" ? unit.entry.source : unit.source;
 		const identity = identityOf(source);
 		const members = unit.kind === "repo" ? [unit.entry] : unit.entries;
-		const paths = unit.kind === "paths" ? unit.entries.map((e) => e.path!) : undefined;
+		const paths = unit.kind === "worktree" ? unit.entries.map((e) => e.path!) : undefined;
 		try {
+			const resolveError = resolveErrors.get(unit);
+			if (resolveError) throw resolveError;
 			const outcome = await ensureUnit(unit, npm, opts, log);
 			report.packages.push(outcome);
 			if (outcome.status !== "failed") {
 				for (const e of members) {
-					desired.push({ identity: entryKeyOf(e), entry: toSettingsEntry(e) });
+					desired.push({ identity: entryKeyOf(e), entry: toSettingsEntry(e, outcome.commit) });
 					state.packages.push({ identity, source: e.source.raw, commit: outcome.commit, ...(e.path !== undefined ? { path: e.path } : {}) });
 				}
 			}
 		} catch (err) {
 			const error = (err as Error).message;
 			report.packages.push({ identity, source: source.raw, ...(paths ? { paths } : {}), status: "failed", error });
-			// Keep the last good state: whatever settings had for this repository stays.
+			// Keep the last good state: whatever settings had for these packages stays.
+			const keys = new Set(members.map(entryKeyOf));
 			const keep =
 				unit.kind === "repo"
 					? [currentById.get(identity)].filter((p): p is SettingsPackage => p !== undefined).map((entry) => ({ identity, entry }))
 					: currentPackages.flatMap((entry) => {
 							const key = store.keyOf(sourceOf(entry) ?? "");
-							return key?.startsWith(`${identity}//`) ? [{ identity: key, entry }] : [];
+							return key !== undefined && keys.has(key) ? [{ identity: key, entry }] : [];
 						});
 			if (keep.length > 0) {
 				desired.push(...keep);
@@ -202,11 +247,13 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 	}
 
 	let removed: ReturnType<typeof planPackages>["removed"] = [];
+	let finalPackages: SettingsPackage[] = [];
 	await withFileLock(settingsPath, () => {
 		// Re-read under the lock: pi may have written since we started.
 		const current = readJsonObject(settingsPath);
 		const plan = planPackages(Array.isArray(current.packages) ? current.packages : [], desired, opts.selfIdentity, store.keyOf);
 		removed = plan.removed;
+		finalPackages = plan.next;
 		report.removed = plan.removed.map((r) => ({ source: r.source, kind: r.kind }));
 		report.keptLocal = plan.keptLocal;
 		report.keptSelf = plan.keptSelf;
@@ -246,15 +293,29 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 			report.warnings.push(`${r.source}: removed from settings, but its files could not be deleted: ${(err as Error).message}`);
 		}
 	}
-	// Store checkouts of repositories no lockfile names any more (and leftovers of an
-	// interrupted update). A repository whose update failed is still named, so it stays.
-	for (const dir of store.unusedCheckouts()) {
+	// Worktrees no settings entry points into (an earlier pin, a dropped package, a 0.2
+	// checkout, leftovers of an interrupted update), then bare clones no worktree uses.
+	// A package whose update failed still points at its old worktree, so that one stays.
+	const inUse = new Set(finalPackages.flatMap((p) => store.worktreeOf(sourceOf(p) ?? "") ?? []));
+	for (const dir of store.unusedWorktrees(inUse)) {
 		try {
 			rmSync(dir, { recursive: true, force: true });
 			pruneEmptyParents(dir, store.root);
 			log(`removed checkout ${relative(agentDir, dir)}`);
 		} catch (err) {
 			report.warnings.push(`${dir}: could not be deleted: ${(err as Error).message}`);
+		}
+	}
+	for (const { bare, used } of store.bareRepos(inUse)) {
+		try {
+			if (used) await pruneWorktrees(bare);
+			else {
+				rmSync(bare, { recursive: true, force: true });
+				pruneEmptyParents(bare, store.reposRoot);
+				log(`removed ${relative(agentDir, bare)}`);
+			}
+		} catch (err) {
+			report.warnings.push(`${bare}: could not be cleaned up: ${(err as Error).message}`);
 		}
 	}
 
@@ -274,23 +335,69 @@ async function ensureUnit(unit: Unit, npm: ReturnType<typeof resolveNpmCommand>,
 			log,
 		});
 	}
+	return ensureWorktree(unit, npm, opts, log);
+}
+
+/** One commit of a monorepo: a worktree of the repository's bare clone, with its packages' dependencies. */
+async function ensureWorktree(
+	unit: Extract<Unit, { kind: "worktree" }>,
+	npm: ReturnType<typeof resolveNpmCommand>,
+	opts: SyncOptions,
+	log: (m: string) => void,
+): Promise<PackageOutcome> {
+	const { source } = unit;
+	const commit = unit.commit!;
+	const identity = identityOf(source);
 	const paths = unit.entries.map((e) => e.path!);
 	const allowBuilds = [...new Set(unit.entries.flatMap((e) => e.allowBuilds))];
-	return ensureCheckout({
-		source: unit.source,
-		paths,
-		dir: storeCheckoutPathOf(opts.agentDir, unit.source),
-		missingDependencies: (dir) => hasMissingSubdirDependencies(dir, paths),
-		install: async (dir) => {
-			for (const p of paths) {
-				const pkgDir = join(dir, ...p.split("/"));
-				if (!existsSync(pkgDir) || !statSync(pkgDir).isDirectory()) throw new Error(`${p} is not a directory at this commit`);
-			}
-			return (await installSubdirDependencies(dir, paths, npm, allowBuilds)).built;
-		},
-		opts,
-		log,
-	});
+	const base = { identity, source: source.raw, paths };
+	const url = opts.cloneUrl ? opts.cloneUrl(source) : cloneUrlOf(source);
+	const bare = storeRepoPathOf(opts.agentDir, source);
+	const dir = storeWorktreePathOf(opts.agentDir, source, commit);
+	const install = async (at: string) => {
+		for (const p of paths) {
+			const pkgDir = join(at, ...p.split("/"));
+			if (!existsSync(pkgDir) || !statSync(pkgDir).isDirectory()) throw new Error(`${p} is not a directory at ${commit.slice(0, 12)}`);
+		}
+		return (await installSubdirDependencies(at, paths, npm, allowBuilds)).built;
+	};
+
+	const head = await headOf(dir);
+	let reason: string | undefined;
+	if (!existsSync(dir)) reason = "not installed";
+	else if (head === undefined) reason = "not a git checkout";
+	else if (head !== commit) reason = `at ${head.slice(0, 12)}`;
+	else if (!existsSync(bare) || (await commonDirOf(dir)) !== realpathSync(bare)) reason = "not a worktree of its repository";
+	else if ((await originOf(bare)) !== url) reason = "origin differs";
+	else if (await isDirty(dir)) reason = "tracked files modified";
+
+	if (reason === undefined) {
+		if (hasMissingSubdirDependencies(dir, paths)) {
+			if (opts.dryRun) return { ...base, status: "would-update", commit, reason: "dependencies missing" };
+			await install(dir);
+		}
+		return { ...base, status: "verified", commit };
+	}
+	if (opts.dryRun) return { ...base, status: "would-update", commit, reason };
+
+	log(`${identity} [${paths.join(", ")}]: ${reason}, installing ${commit.slice(0, 12)}`);
+	const staging = `${dir}.lockfile-staging`;
+	rmSync(staging, { recursive: true, force: true });
+	try {
+		await ensureBareRepo(bare, url, commit);
+		await pruneWorktrees(bare);
+		await ensureCommit(bare, url, commit);
+		await addWorktree(bare, staging, commit);
+		const built = await install(staging);
+		rmSync(dir, { recursive: true, force: true });
+		await moveWorktree(bare, staging, dir);
+		await pruneWorktrees(bare);
+		return { ...base, status: "updated", commit, built };
+	} catch (err) {
+		rmSync(staging, { recursive: true, force: true });
+		if (existsSync(bare)) await pruneWorktrees(bare).catch(() => {});
+		throw err;
+	}
 }
 
 interface CheckoutTarget {
@@ -347,41 +454,58 @@ async function ensureCheckout({ source, paths, dir, missingDependencies, install
 }
 
 /**
- * pi-lockfile's own checkouts of monorepos. `keyOf` tells which settings entries point
+ * pi-lockfile's own worktrees and bare clones. `keyOf` tells which settings entries point
  * into the store (and at which package); everything else is not ours to manage.
  */
-function storeOf(agentDir: string, units: Unit[]) {
+function storeOf(agentDir: string) {
 	const root = resolve(agentDir, ...STORE_DIR.split("/"));
-	const repos = units.flatMap((u) => (u.kind === "paths" ? [{ identity: identityOf(u.source), dir: storeCheckoutPathOf(agentDir, u.source) }] : []));
+	const reposRoot = resolve(agentDir, ...REPOS_DIR.split("/"));
+	const relOf = (source: string): string | undefined => {
+		if (!source || classifySettingsSource(source).kind !== "local") return undefined;
+		const abs = resolve(agentDir, expandHome(source.trim()));
+		return abs.startsWith(root + sep) ? relative(root, abs).split(sep).join("/") : undefined;
+	};
+	const findGitDirs = (start: string, isHit: (dir: string, name: string) => boolean): string[] => {
+		const found: string[] = [];
+		const walk = (dir: string, depth: number) => {
+			if (!existsSync(dir) || depth > 8) return;
+			for (const name of readdirSync(dir)) {
+				const child = join(dir, name);
+				if (!statSync(child).isDirectory()) continue;
+				if (isHit(child, name)) found.push(child);
+				else walk(child, depth + 1);
+			}
+		};
+		walk(start, 0);
+		return found;
+	};
 	return {
 		root,
-		/** `<identity>//<path>` for an entry into a known checkout, `store:<rel>` for any other store path, undefined outside the store. */
+		reposRoot,
+		/** `<identity>//<path>` for an entry into a worktree, `store:<rel>` for any other store path, undefined outside the store. */
 		keyOf(source: string): string | undefined {
-			if (!source || classifySettingsSource(source).kind !== "local") return undefined;
-			const abs = resolve(agentDir, expandHome(source.trim()));
-			if (!abs.startsWith(root + sep)) return undefined;
-			for (const r of repos) {
-				if (abs.startsWith(r.dir + sep)) return `${r.identity}//${relative(r.dir, abs).split(sep).join("/")}`;
-			}
-			return `store:${relative(root, abs).split(sep).join("/")}`;
+			const rel = relOf(source);
+			if (rel === undefined) return undefined;
+			const parsed = parseStorePath(rel);
+			return parsed ? `${parsed.identity}//${parsed.path}` : `store:${rel}`;
 		},
-		/** Checkouts in the store that no unit uses, including staging leftovers. */
-		unusedCheckouts(): string[] {
-			const keep = new Set(repos.map((r) => r.dir));
-			const found: string[] = [];
-			const walk = (dir: string, depth: number) => {
-				if (!existsSync(dir) || depth > 8) return;
-				if (existsSync(join(dir, ".git"))) {
-					if (!keep.has(dir)) found.push(dir);
-					return;
-				}
-				for (const name of readdirSync(dir)) {
-					const child = join(dir, name);
-					if (statSync(child).isDirectory()) walk(child, depth + 1);
-				}
-			};
-			walk(root, 0);
-			return found;
+		/** The worktree directory a settings entry points into, if any. */
+		worktreeOf(source: string): string | undefined {
+			const rel = relOf(source);
+			const parsed = rel === undefined ? undefined : parseStorePath(rel);
+			return parsed ? join(root, ...`${parsed.identity}@${parsed.commit12}`.split("/")) : undefined;
+		},
+		/** Checkouts under the store that `inUse` does not name: earlier pins, 0.2 checkouts, staging leftovers. */
+		unusedWorktrees(inUse: Set<string>): string[] {
+			return findGitDirs(root, (dir) => existsSync(join(dir, ".git"))).filter((d) => !inUse.has(d));
+		},
+		/** Every bare clone, and whether a worktree in use belongs to it. */
+		bareRepos(inUse: Set<string>): { bare: string; used: boolean }[] {
+			const usedIds = new Set([...inUse].map((d) => relative(root, d).split(sep).join("/").replace(/@[0-9a-f]{12}$/, "")));
+			return findGitDirs(reposRoot, (_dir, name) => name.endsWith(".git")).map((bare) => ({
+				bare,
+				used: usedIds.has(relative(reposRoot, bare).split(sep).join("/").replace(/\.git$/, "")),
+			}));
 		},
 	};
 }

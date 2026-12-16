@@ -4,7 +4,7 @@ A [pi](https://pi.dev) extension that keeps your installed pi packages pinned to
 
 The extension only enforces lockfiles. Deciding what goes into a lockfile (auditing, review) is a separate process and does not depend on this extension.
 
-> Status: 0.2, early. Tested against pi 1.10.0 on Linux.
+> Status: 0.3, early. Tested against pi 1.10.0 on Linux.
 
 "Lockfile" in this README means a pi-lockfile lockfile (format below). npm's `package-lock.json` is always called by that name.
 
@@ -13,12 +13,12 @@ The extension only enforces lockfiles. Deciding what goes into a lockfile (audit
 On every pi startup it syncs in the background:
 
 1. It fetches the lockfiles you subscribe to and merges them. A lockfile that cannot be fetched falls back to its last good copy. A lockfile that is invalid, or two lockfiles that disagree about the same repository, stop the sync and change nothing.
-2. For each locked repository, it checks that the checkout is at the pinned commit, has the right origin, and has no modified tracked files. If not, it builds a fresh checkout in a staging directory, installs dependencies without lifecycle scripts, and swaps it in. A whole repository is checked out where pi keeps git packages (`~/.pi/agent/git/<host>/<owner>/<repo>`); a monorepo whose packages are locked by `path` is checked out once in pi-lockfile's own directory (`~/.pi/agent/pi-lockfile/git/<host>/<owner>/<repo>`).
+2. For each locked repository, it checks that the checkout is at the pinned commit, has the right origin, and has no modified tracked files. If not, it builds a fresh checkout in a staging directory, installs dependencies without lifecycle scripts, and swaps it in. A whole repository is checked out where pi keeps git packages (`~/.pi/agent/git/<host>/<owner>/<repo>`); a monorepo whose packages are locked by `path` is cloned once, bare, into pi-lockfile's own directory (`~/.pi/agent/pi-lockfile/repos/<host>/<owner>/<repo>.git`), with one worktree per pinned commit (`~/.pi/agent/pi-lockfile/git/<host>/<owner>/<repo>@<commit12>`).
 3. It rewrites the `packages` array in pi's `settings.json` (under pi's own lock, touching no other field):
-   - entries from the lockfiles; a `path` entry becomes a local path into pi-lockfile's checkout (`./pi-lockfile/git/<host>/<owner>/<repo>/<path>`), which pi loads in place
+   - entries from the lockfiles; a `path` entry becomes a local path into the worktree of its commit (`./pi-lockfile/git/<host>/<owner>/<repo>@<commit12>/<path>`), which pi loads in place
    - pi-lockfile's own entry, which is kept even if no lockfile mentions it
    - your own local-path entries, kept as they are
-   - every other npm or git entry is removed, and its files are deleted; so is every monorepo checkout no lockfile names any more
+   - every other npm or git entry is removed, and its files are deleted; so is every monorepo worktree no entry points into any more, and every bare clone left with no worktree
 4. If anything changed, it tells you to run `/lockfile reload`.
 
 A package that fails to update keeps its previous entry and checkout. The rest of the sync still applies, removals included.
@@ -94,11 +94,12 @@ A client can subscribe to several lockfiles, for example a shared base plus one 
 
 pi's own git sources always install a whole repository. Many pi package repositories are monorepos with one package per directory and no `pi` manifest at the root, so pi installs nothing from them; others have a root manifest that loads every package. A `path` entry installs just one package:
 
-- One checkout per repository, so every `path` entry of a repository must pin the same commit, in every lockfile. A repository is locked either whole or by `path`, not both.
+- Each `path` entry pins its own commit. Entries of a repository that pin the same commit share one worktree; different commits get separate worktrees of the same bare clone, so the repository is fetched once and each commit's files are checked out once. A repository is locked either whole or by `path`, not both. The same `path` must pin the same commit in every lockfile.
 - Dependencies, still without lifecycle scripts:
-  - If the root's npm `workspaces` include the package: `npm ci --workspace <path>` at the root (`npm install` without a root `package-lock.json`). Transitive versions come from the root `package-lock.json`, and sibling packages it depends on are linked from the same checkout, i.e. the commit that was audited. A sibling that is only a peer dependency is linked only if it is locked too. This needs `npmCommand` to be npm.
+  - If the root's npm `workspaces` include the package: `npm ci --workspace <path>` at the root (`npm install` without a root `package-lock.json`). Transitive versions come from the root `package-lock.json`, and sibling packages it depends on are linked from the same checkout, i.e. the commit that was audited. A sibling that is only a peer dependency is linked only if it is locked too, at the same commit (see Known gaps). This needs `npmCommand` to be npm.
   - Otherwise (for example a pnpm monorepo): only the package's `dependencies` and `optionalDependencies` are installed, into its own `node_modules`, by npm as configured in `npmCommand`, or with `npm ci` if the package has its own `package-lock.json`. The package's `package.json` is not handed to npm as is, because devDependencies there often use pnpm-only specifiers (`catalog:`, `workspace:`) that npm rejects even with `--omit=dev`. Without a lockfile of its own, transitive versions are not pinned.
-- `allowBuilds` on any `path` entry of a repository applies to that repository's install.
+- `allowBuilds` on any `path` entry applies to the install of that entry's worktree, i.e. to every entry of the repository pinned at the same commit.
+- Disk: each pinned commit is a full checkout with its own `node_modules`, much as installing each package from npm would be.
 
 ## Commands
 
@@ -125,6 +126,7 @@ pi loads a project's `.pi/settings.json` packages and `.pi/extensions` only afte
 - **Lockfiles are not signed.** Trust rests on HTTPS and on who can write to wherever a lockfile is hosted.
 - **pi's own commands still work.** `pi install` or `pi update` can add or move packages between syncs (with scripts blocked by `guardNativeInstalls`). The next sync undoes it.
 - **Transitive dependencies are not pinned** unless the package ships a `package-lock.json` (or, for a `path` entry, its npm workspace root does), in which case `npm ci` installs exactly that.
+- **Soft peers across commits.** Siblings are linked from the package's own worktree. If package `a` lists sibling `b` only as a peer dependency and `b` is pinned at a different commit, `a` cannot import `b`: `b` is in another worktree. Pin both at the same commit when that matters.
 - **Code outside a `path`.** pi loads only the package directory, but its code can still import files elsewhere in the repository by relative path. Those files are at the pinned commit like everything else; an audit has to cover them.
 - `allowBuilds` works with npm and pnpm, not bun. With `npmCommand` set to something other than npm or pnpm, `guardNativeInstalls` only warns.
 
