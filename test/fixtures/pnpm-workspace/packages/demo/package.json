@@ -1,0 +1,13 @@
+{
+  "name": "demo",
+  "version": "1.0.0",
+  "dependencies": {
+    "debug": "2.6.9",
+    "ms": "catalog:",
+    "old-ms": "npm:ms@2.0.0",
+    "@types/ms": "^2.1.0",
+    "use-sync-external-store": "1.5.0"
+  },
+  "optionalDependencies": { "fsevents": "2.3.3" },
+  "devDependencies": { "typescript": "catalog:", "other": "workspace:*" }
+}

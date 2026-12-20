@@ -1,6 +1,6 @@
 {
   "name": "pi-lockfile",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Keep pi's packages pinned to lockfiles of exact git commits; installs them without lifecycle scripts.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

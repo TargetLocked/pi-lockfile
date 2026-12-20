@@ -14,11 +14,14 @@
  * - anything else (for example a pnpm monorepo): only the package's runtime
  *   `dependencies` are installed into its own node_modules. Its package.json is not
  *   handed to npm, because devDependencies there often use pnpm-only specifiers
- *   (`catalog:`, `workspace:`) that npm rejects even with --omit=dev.
+ *   (`catalog:`, `workspace:`) that npm rejects even with --omit=dev. With a root
+ *   pnpm-lock.yaml, the versions and checksums come from it (see pnpm-lock.ts) and npm
+ *   runs `npm ci`; a lockfile that cannot be reproduced is an error, not a fallback.
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
+import { pnpmInstallPlan } from "./pnpm-lock.ts";
 import { run } from "./proc.ts";
 
 export type PackageManagerName = "npm" | "pnpm" | "bun";
@@ -261,8 +264,21 @@ export async function installSubdirDependencies(root: string, paths: string[], n
 		if (packageLockFor(npm.name, dir)) {
 			await runInstall(dir, npm, true);
 			usedPackageLock = true;
+			dirs.push(dir);
+			continue;
+		}
+		let plan: ReturnType<typeof pnpmInstallPlan>;
+		try {
+			plan = pnpmInstallPlan(root, dir);
+		} catch (e) {
+			throw new Error(`${p}: cannot pin its dependencies from the repository's pnpm-lock.yaml: ${(e as Error).message}`);
+		}
+		if (plan) {
+			if (npm.name !== "npm") throw new Error(`${p} is locked by the repository's pnpm-lock.yaml, which pi-lockfile installs with npm, but npmCommand runs ${npm.name}`);
+			await installDependenciesOnly(root, dir, plan.manifest, npm, plan.packageLock);
+			usedPackageLock = true;
 		} else {
-			await installDependenciesOnly(root, dir, specs, npm);
+			await installDependenciesOnly(root, dir, { dependencies: rebase(specs.dependencies, dir), optionalDependencies: rebase(specs.optionalDependencies, dir) }, npm);
 		}
 		dirs.push(dir);
 	}
@@ -270,8 +286,17 @@ export async function installSubdirDependencies(root: string, paths: string[], n
 	return { ran: true, usedPackageLock, built: [...allowBuilds] };
 }
 
-/** Install only `dependencies` and `optionalDependencies` of the package at `dir` into dir/node_modules. */
-async function installDependenciesOnly(root: string, dir: string, specs: ReturnType<typeof dependencySpecs>, npm: NpmCommand): Promise<void> {
+/**
+ * Install `dependencies` and `optionalDependencies` into dir/node_modules, from a manifest of
+ * just those (and `npm ci` with `packageLock` when given).
+ */
+async function installDependenciesOnly(
+	root: string,
+	dir: string,
+	deps: { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string> },
+	npm: NpmCommand,
+	packageLock?: Record<string, unknown>,
+): Promise<void> {
 	// Inside the checkout (untracked, removed afterwards), so node_modules can be renamed into place.
 	const work = join(root, DEPS_ONLY_DIR);
 	rmSync(work, { recursive: true, force: true });
@@ -281,11 +306,12 @@ async function installDependenciesOnly(root: string, dir: string, specs: ReturnT
 			name: "pi-lockfile-deps",
 			version: "0.0.0",
 			private: true,
-			dependencies: rebase(specs.dependencies, dir),
-			optionalDependencies: rebase(specs.optionalDependencies, dir),
+			dependencies: deps.dependencies,
+			optionalDependencies: deps.optionalDependencies,
 		};
 		writeFileSync(join(work, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-		await runInstall(work, npm, false);
+		if (packageLock) writeFileSync(join(work, "package-lock.json"), `${JSON.stringify(packageLock, null, 2)}\n`);
+		await runInstall(work, npm, packageLock !== undefined);
 		const target = join(dir, "node_modules");
 		rmSync(target, { recursive: true, force: true });
 		if (existsSync(join(work, "node_modules"))) renameSync(join(work, "node_modules"), target);
