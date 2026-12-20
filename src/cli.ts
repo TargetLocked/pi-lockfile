@@ -17,7 +17,7 @@ import { resolve } from "node:path";
 import { expandHome, getAgentDir, stripBom } from "./config.ts";
 import { selfIdentityOf } from "./extension.ts";
 import { mergeLockfiles, type ParsedLockfile, parseLockfile } from "./lockfile.ts";
-import { formatReport, sync } from "./sync.ts";
+import { formatReport, hasLinkChanges, sync } from "./sync.ts";
 
 async function main(argv: string[]): Promise<number> {
 	const args = [...argv];
@@ -51,7 +51,7 @@ async function main(argv: string[]): Promise<number> {
 	const lines = formatReport(report).filter((l) => !quiet || !(l.startsWith("ok ") || l.startsWith("local ")));
 	if (lines.length) console.log(lines.join("\n"));
 	if (report.packages.some((p) => p.status === "failed")) return 2;
-	if (dryRun && (report.settingsChanged || report.packages.some((p) => p.status === "would-update"))) return 3;
+	if (dryRun && (report.settingsChanged || report.packages.some((p) => p.status === "would-update") || hasLinkChanges(report))) return 3;
 	return 0;
 }
 

@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -475,5 +475,128 @@ describe("monorepo packages by path", () => {
 		assert.equal(existsSync(join(agentDir, "pi-lockfile", "git", HOST)), false, "empty parents pruned");
 		assert.equal(existsSync(join(agentDir, "pi-lockfile", "repos", HOST)), false, "empty parents pruned");
 		assert.deepEqual(storeEntries(), []);
+	});
+});
+
+describe("shared links between locked packages", () => {
+	const links = join(agentDir, "node_modules");
+	const checkout = (repo: string) => join(agentDir, "git", HOST, ...repo.split("/"));
+	const wt = (repo: string, commit: string) => join(agentDir, "pi-lockfile", "git", HOST, ...`${repo}@${commit.slice(0, 12)}`.split("/"));
+	/** What `import "<name>"` from a file in `dir` resolves to, as pi's loader (Node resolution) finds it; in a fresh process, since Node caches lookups. */
+	const resolveFrom = (dir: string, name: string) => {
+		const script = "try { console.log(require('node:module').createRequire(process.argv[1]).resolve(process.argv[2])) } catch { console.log('') }";
+		return sh(process.execPath, ["-e", script, join(dir, "index.js"), name]) || undefined;
+	};
+	let permV1 = "";
+	let permV2 = "";
+	let companionV1 = "";
+	let monoV1 = "";
+
+	before(() => {
+		writeFileSync(join(agentDir, "pi-lockfile.json"), JSON.stringify({ lockfiles: [lockfilePath] }));
+		// A package others build on, and a companion that declares it only as a peer.
+		const perm = makeRepo("acme/perm");
+		writeFileSync(join(perm, "package.json"), JSON.stringify({ name: "@acme/perm", version: "1.0.0", main: "index.js", pi: { extensions: ["./index.js"] } }));
+		writeFileSync(join(perm, "index.js"), "module.exports = 1;\n");
+		permV1 = commitAll(perm, "perm 1");
+		writeFileSync(join(perm, "index.js"), "module.exports = 2;\n");
+		permV2 = commitAll(perm, "perm 2");
+		const companion = makeRepo("acme/companion");
+		writeFileSync(join(companion, "package.json"), JSON.stringify({ name: "companion", version: "1.0.0", peerDependencies: { "@acme/perm": "*" } }));
+		writeFileSync(join(companion, "index.js"), "require('@acme/perm');\n");
+		companionV1 = commitAll(companion, "companion 1");
+		// A monorepo whose package is locked by path, and a whole repo that reuses its name.
+		const mono = makeRepo("acme/links-mono");
+		mkdirSync(join(mono, "packages", "q"), { recursive: true });
+		writeFileSync(join(mono, "package.json"), JSON.stringify({ name: "links-mono", private: true }));
+		writeFileSync(join(mono, "packages", "q", "package.json"), JSON.stringify({ name: "q", version: "1.0.0", main: "index.js" }));
+		writeFileSync(join(mono, "packages", "q", "index.js"), "module.exports = 'q';\n");
+		monoV1 = commitAll(mono, "mono 1");
+		const twin = makeRepo("acme/twin");
+		writeFileSync(join(twin, "package.json"), JSON.stringify({ name: "@acme/perm", version: "9.0.0" }));
+		commitAll(twin, "twin 1");
+	});
+
+	it("links each locked package by name, so a peer resolves to its pinned checkout", async () => {
+		writeLockfile([
+			{ source: `git:${HOST}/acme/perm@${permV1}` },
+			{ source: `git:${HOST}/acme/companion@${companionV1}` },
+			{ source: `git:${HOST}/acme/links-mono@${monoV1}`, path: "packages/q" },
+		]);
+		const dry = await run({ dryRun: true });
+		assert.deepEqual(dry.links.linked.map((l) => l.name), [], "a dry run links only checkouts that exist");
+		assert.equal(existsSync(links), false, "and creates nothing");
+
+		const r = await run();
+		assert.deepEqual(r.links.linked, [
+			{ name: "@acme/perm", target: `git/${HOST}/acme/perm` },
+			{ name: "companion", target: `git/${HOST}/acme/companion` },
+			{ name: "q", target: `pi-lockfile/git/${HOST}/acme/links-mono@${monoV1.slice(0, 12)}/packages/q` },
+		]);
+		assert.ok(lstatSync(join(links, "@acme", "perm")).isSymbolicLink());
+		assert.equal(resolveFrom(checkout("acme/companion"), "@acme/perm"), join(realpathSync(checkout("acme/perm")), "index.js"));
+		assert.equal(resolveFrom(checkout("acme/companion"), "q"), join(realpathSync(wt("acme/links-mono", monoV1)), "packages", "q", "index.js"));
+		assert.equal(resolveFrom(join(wt("acme/links-mono", monoV1), "packages", "q"), "@acme/perm"), join(realpathSync(checkout("acme/perm")), "index.js"), "from a worktree too");
+
+		const again = await run();
+		assert.deepEqual(again.links, { linked: [], unlinked: [] }, "nothing to do on the next sync");
+	});
+
+	it("leaves entries it does not own alone", async () => {
+		mkdirSync(join(links, "companion-x"), { recursive: true });
+		symlinkSync(join(root, "elsewhere"), join(links, "foreign"));
+		rmSync(join(links, "companion"));
+		mkdirSync(join(links, "companion"));
+		const r = await run();
+		assert.deepEqual(r.links, { linked: [], unlinked: [] });
+		assert.match(r.warnings.join("\n"), /node_modules\/companion exists and is not pi-lockfile's link, so companion is not linked/);
+		assert.ok(existsSync(join(links, "companion-x")));
+		assert.ok(lstatSync(join(links, "foreign")).isSymbolicLink());
+		rmSync(join(links, "companion"), { recursive: true });
+		assert.deepEqual((await run()).links.linked.map((l) => l.name), ["companion"], "linked once the name is free");
+	});
+
+	it("repoints a link when its package moves to a new pin", async () => {
+		writeLockfile([
+			{ source: `git:${HOST}/acme/perm@${permV2}` },
+			{ source: `git:${HOST}/acme/companion@${companionV1}` },
+			{ source: `git:${HOST}/acme/links-mono@${monoV1}`, path: "packages/q" },
+		]);
+		const r = await run();
+		assert.equal(statusOf(r, "acme/perm"), "updated");
+		assert.deepEqual(r.links, { linked: [], unlinked: [] }, "a whole repository stays at the same path");
+		const loaded = sh(process.execPath, ["-e", "console.log(require('node:module').createRequire(process.argv[1])('@acme/perm'))", join(checkout("acme/companion"), "index.js")]);
+		assert.equal(loaded, "2", "the companion loads the new pin");
+	});
+
+	it("links neither of two locked packages with the same name", async () => {
+		writeLockfile([
+			{ source: `git:${HOST}/acme/perm@${permV2}` },
+			{ source: `git:${HOST}/acme/companion@${companionV1}` },
+			{ source: `git:${HOST}/acme/twin@main`, unpinned: true },
+		]);
+		const r = await run();
+		assert.match(r.warnings.join("\n"), /two locked packages are named @acme\/perm \(git\/example.test\/acme\/perm, git\/example.test\/acme\/twin\)/);
+		assert.deepEqual(r.links.unlinked, [
+			{ name: "@acme/perm", reason: "no longer locked" },
+			{ name: "q", reason: "no longer locked" },
+		]);
+		assert.equal(existsSync(join(links, "@acme")), false, "empty scope directory removed");
+		assert.equal(resolveFrom(checkout("acme/companion"), "@acme/perm"), undefined);
+	});
+
+	it("removes dangling links and the directory once nothing is locked", async () => {
+		writeLockfile([{ source: `git:${HOST}/acme/companion@${companionV1}` }]);
+		mkdirSync(join(links, "@gone"), { recursive: true });
+		symlinkSync(join("..", "..", "git", HOST, "acme", "removed-long-ago"), join(links, "@gone", "pkg"));
+		const r = await run();
+		assert.deepEqual(r.links.unlinked, [{ name: "@gone/pkg", reason: "dangling" }]);
+		assert.equal(existsSync(join(links, "@gone")), false);
+		rmSync(join(links, "companion-x"), { recursive: true });
+		rmSync(join(links, "foreign"));
+		writeLockfile([]);
+		const last = await run();
+		assert.deepEqual(last.links.unlinked, [{ name: "companion", reason: "no longer locked" }]);
+		assert.equal(existsSync(links), false, "empty links directory removed");
 	});
 });
