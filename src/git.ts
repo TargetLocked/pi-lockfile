@@ -6,7 +6,7 @@
  * prompts for credentials.
  */
 
-import { existsSync, mkdirSync, realpathSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { run } from "./proc.ts";
 
 const GIT_ENV = {
@@ -126,8 +126,15 @@ export async function addWorktree(bare: string, dir: string, sha: string): Promi
 	if (head !== sha) throw new Error(`worktree of ${sha} at ${dir} ended at ${head ?? "nothing"}`);
 }
 
-/** Rename a worktree directory and tell the repository where it went. */
-export async function moveWorktree(bare: string, from: string, to: string): Promise<void> {
+/**
+ * Move the worktree at `from` to `to`, replacing whatever is at `to`, and tell the repository
+ * where it went. A worktree being replaced is forgotten first: its entry would otherwise still
+ * name `to` once the new one moves in, and `git worktree prune` drops all but the first (by
+ * name) of two entries for one path, which can be the one the new checkout uses.
+ */
+export async function replaceWorktree(bare: string, from: string, to: string): Promise<void> {
+	rmSync(to, { recursive: true, force: true });
+	await pruneWorktrees(bare);
 	renameSync(from, to);
 	await git(["worktree", "repair", to], bare);
 }

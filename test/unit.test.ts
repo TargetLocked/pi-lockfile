@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { resolveNpmCommand } from "../src/deps.ts";
+import { addWorktree, headOf, replaceWorktree } from "../src/git.ts";
 import { mergeLockfiles, parseLockfile, toSettingsEntry } from "../src/lockfile.ts";
 import { planNpmCommand, planPackages, withFileLock } from "../src/settings.ts";
 import { checkoutPathOf, classifySettingsSource, parseGitSource } from "../src/source.ts";
@@ -276,5 +278,38 @@ describe("withFileLock", () => {
 		await withFileLock(file, () => order.push("c"));
 		assert.equal(order.at(-1), "c");
 		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("replaceWorktree", () => {
+	it("leaves one worktree entry for the path, the one the new checkout uses", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-lockfile-wt-"));
+		try {
+			const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.test", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.test" };
+			const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, env, encoding: "utf-8" }).trim();
+			const src = join(dir, "src");
+			mkdirSync(src);
+			git(["init", "-q", "-b", "main"], src);
+			writeFileSync(join(src, "f"), "1\n");
+			git(["add", "f"], src);
+			git(["commit", "-q", "-m", "1"], src);
+			const sha = git(["rev-parse", "HEAD"], src);
+			const bare = join(dir, "bare.git");
+			git(["clone", "-q", "--bare", src, bare], dir);
+
+			// Installed the way sync installs: through a staging worktree, twice at the same path.
+			const target = join(dir, "repo@commit");
+			const staging = `${target}.lockfile-staging`;
+			for (let i = 0; i < 3; i++) {
+				await addWorktree(bare, staging, sha);
+				await replaceWorktree(bare, staging, target);
+				// No prune here: a leftover entry that still names target would be a duplicate,
+				// and git's prune keeps only one of the two, by name rather than by which is live.
+				assert.equal(readdirSync(join(bare, "worktrees")).length, 1, `after install ${i + 1}`);
+				assert.equal(await headOf(target), sha);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
