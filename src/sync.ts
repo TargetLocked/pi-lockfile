@@ -13,6 +13,9 @@
  * 3. Under pi's settings lock, rewrite `packages`: lockfile entries, our own entry, local paths.
  *    Every other npm or git entry is removed, and so is its checkout; so is every worktree
  *    and bare clone no entry uses any more.
+ * 4. Link each package pi now loads from a managed checkout into `<agentDir>/node_modules`
+ *    under its package name, so locked packages can import each other (see links.ts), and
+ *    remove the links of packages that are gone.
  *
  * A package that fails to update keeps its current settings entry and checkout (keep the
  * last good state), and the rest of the sync, revocations included, still applies.
@@ -30,6 +33,7 @@ import {
 	uninstallNpmPackage,
 } from "./deps.ts";
 import { addWorktree, commonDirOf, ensureBareRepo, ensureCommit, freshCheckout, headOf, isDirty, originOf, pruneWorktrees, remoteTip, replaceWorktree } from "./git.ts";
+import { applyLinks, planLinks } from "./links.ts";
 import { entryKeyOf, type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
 import {
 	planNpmCommand,
@@ -84,6 +88,8 @@ export interface SyncReport {
 	keptLocal: string[];
 	keptSelf?: string;
 	npmCommand?: { from: unknown; to: string[] };
+	/** Changes to the shared links in `<agentDir>/node_modules` (targets relative to the agent directory). */
+	links: { linked: { name: string; target: string }[]; unlinked: { name: string; reason: string }[] };
 	settingsChanged: boolean;
 	warnings: string[];
 }
@@ -164,6 +170,7 @@ export async function sync(opts: SyncOptions): Promise<SyncReport> {
 		packages: [],
 		removed: [],
 		keptLocal: [],
+		links: { linked: [], unlinked: [] },
 		settingsChanged: false,
 		warnings: [],
 	};
@@ -273,6 +280,15 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 		}
 	});
 
+	// Directories pi loads locked packages from: git checkouts and worktree paths, not the
+	// user's own local paths. Planned now, so a dry run reports it; applied after removals.
+	const linkPlan = planLinks(agentDir, packageDirsOf(agentDir, finalPackages, store));
+	report.warnings.push(...linkPlan.warnings);
+	report.links = {
+		linked: linkPlan.link.map((l) => ({ name: l.name, target: relative(agentDir, l.target).split(sep).join("/") })),
+		unlinked: linkPlan.unlink,
+	};
+
 	if (opts.dryRun) return report;
 
 	// Settings no longer reference these, so pi will not load them; now remove the files.
@@ -319,8 +335,33 @@ async function apply(config: ClientConfig, entries: LockfileEntry[], report: Syn
 		}
 	}
 
+	report.warnings.push(...applyLinks(agentDir, linkPlan));
+	for (const l of report.links.linked) log(`linked ${l.name} -> ${l.target}`);
+	for (const l of report.links.unlinked) log(`unlinked ${l.name} (${l.reason})`);
+
 	writeFileAtomic(join(stateDirOf(agentDir), "state.json"), `${JSON.stringify(state, null, 2)}\n`);
 	return report;
+}
+
+/** The directory each settings entry from a lockfile loads: pi's git checkout, or a path into a worktree. */
+function packageDirsOf(agentDir: string, packages: SettingsPackage[], store: ReturnType<typeof storeOf>): string[] {
+	const dirs: string[] = [];
+	for (const pkg of packages) {
+		const src = sourceOf(pkg);
+		if (!src) continue;
+		const kind = classifySettingsSource(src);
+		try {
+			if (kind.kind === "git") {
+				const [host, ...rest] = kind.identity.split("/");
+				dirs.push(insideRoot(join(agentDir, "git"), host!, ...rest));
+			} else if (store.worktreeOf(src) !== undefined) {
+				dirs.push(resolve(agentDir, expandHome(src.trim())));
+			}
+		} catch {
+			// A path outside its root is not ours to link.
+		}
+	}
+	return dirs;
 }
 
 async function ensureUnit(unit: Unit, npm: ReturnType<typeof resolveNpmCommand>, opts: SyncOptions, log: (m: string) => void): Promise<PackageOutcome> {
@@ -554,6 +595,8 @@ export function formatReport(r: SyncReport): string[] {
 	for (const x of r.removed) lines.push(`${r.dryRun ? "remove " : "removed"}  ${x.source}`);
 	for (const x of r.keptLocal) lines.push(`local    ${x}`);
 	if (r.keptSelf) lines.push(`self     ${r.keptSelf} (not in any lockfile)`);
+	for (const l of r.links.linked) lines.push(`${r.dryRun ? "link   " : "linked "}  ${l.name} -> ${l.target}`);
+	for (const l of r.links.unlinked) lines.push(`${r.dryRun ? "unlink " : "unlinked"} ${l.name} (${l.reason})`);
 	if (r.npmCommand) lines.push(`npmCommand ${JSON.stringify(r.npmCommand.from ?? null)} -> ${JSON.stringify(r.npmCommand.to)}`);
 	for (const w of r.warnings) lines.push(`warning: ${w}`);
 	return lines;
@@ -561,5 +604,9 @@ export function formatReport(r: SyncReport): string[] {
 
 /** Whether a reload is needed for the running pi to match what is on disk. */
 export function needsReload(r: SyncReport): boolean {
-	return r.settingsChanged || r.packages.some((p) => p.status === "updated") || r.removed.length > 0;
+	return r.settingsChanged || r.packages.some((p) => p.status === "updated") || r.removed.length > 0 || hasLinkChanges(r);
+}
+
+export function hasLinkChanges(r: SyncReport): boolean {
+	return r.links.linked.length > 0 || r.links.unlinked.length > 0;
 }

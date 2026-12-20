@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { resolveNpmCommand } from "../src/deps.ts";
+import { isLinkableName, planLinks } from "../src/links.ts";
 import { addWorktree, headOf, replaceWorktree } from "../src/git.ts";
 import { mergeLockfiles, parseLockfile, toSettingsEntry } from "../src/lockfile.ts";
 import { planNpmCommand, planPackages, withFileLock } from "../src/settings.ts";
@@ -311,5 +312,29 @@ describe("replaceWorktree", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("planLinks", () => {
+	it("accepts only names npm would publish", () => {
+		for (const ok of ["pi-tools", "@gotgenes/pi-permission-system", "a.b_c~d"]) assert.ok(isLinkableName(ok), ok);
+		for (const bad of ["", "..", "../x", "@scope/../x", "a/b", "@scope", "Upper", ".hidden", "@s/x/y", 5]) assert.ok(!isLinkableName(bad), String(bad));
+	});
+
+	it("links nothing outside the managed checkouts, and warns about names it cannot link", () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-lockfile-links-"));
+		const pkg = (rel: string, name: string) => {
+			const dir = join(agentDir, ...rel.split("/"));
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "package.json"), JSON.stringify({ name }));
+			return dir;
+		};
+		const ok = pkg("git/h/o/ok", "ok");
+		const evil = pkg("git/h/o/evil", "../../settings");
+		const outside = pkg("my-dev-ext", "mine");
+		const plan = planLinks(agentDir, [ok, evil, outside, join(agentDir, "git", "h", "o", "missing")]);
+		assert.deepEqual(plan.link, [{ name: "ok", target: ok }]);
+		assert.match(plan.warnings.join("\n"), /package name "..\/..\/settings" cannot be linked/);
+		rmSync(agentDir, { recursive: true, force: true });
 	});
 });
