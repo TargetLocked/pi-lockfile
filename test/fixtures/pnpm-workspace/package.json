@@ -1,0 +1,1 @@
+{ "name": "fixture-root", "private": true, "devDependencies": { "typescript": "catalog:" } }

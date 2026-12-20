@@ -4,7 +4,7 @@ A [pi](https://pi.dev) extension that keeps your installed pi packages pinned to
 
 The extension only enforces lockfiles. Deciding what goes into a lockfile (auditing, review) is a separate process and does not depend on this extension.
 
-> Status: 0.3, early. Tested against pi 1.10.0 on Linux.
+> Status: 0.4, early. Tested against pi 1.10.0 on Linux.
 
 "Lockfile" in this README means a pi-lockfile lockfile (format below). npm's `package-lock.json` is always called by that name.
 
@@ -97,7 +97,10 @@ pi's own git sources always install a whole repository. Many pi package reposito
 - Each `path` entry pins its own commit. Entries of a repository that pin the same commit share one worktree; different commits get separate worktrees of the same bare clone, so the repository is fetched once and each commit's files are checked out once. A repository is locked either whole or by `path`, not both. The same `path` must pin the same commit in every lockfile.
 - Dependencies, still without lifecycle scripts:
   - If the root's npm `workspaces` include the package: `npm ci --workspace <path>` at the root (`npm install` without a root `package-lock.json`). Transitive versions come from the root `package-lock.json`, and sibling packages it depends on are linked from the same checkout, i.e. the commit that was audited. A sibling that is only a peer dependency is linked only if it is locked too, at the same commit (see Known gaps). This needs `npmCommand` to be npm.
-  - Otherwise (for example a pnpm monorepo): only the package's `dependencies` and `optionalDependencies` are installed, into its own `node_modules`, by npm as configured in `npmCommand`, or with `npm ci` if the package has its own `package-lock.json`. The package's `package.json` is not handed to npm as is, because devDependencies there often use pnpm-only specifiers (`catalog:`, `workspace:`) that npm rejects even with `--omit=dev`. Without a lockfile of its own, transitive versions are not pinned.
+  - Otherwise (for example a pnpm monorepo): only the package's `dependencies` and `optionalDependencies` are installed, into its own `node_modules`. The package's `package.json` is not handed to npm as is, because devDependencies there often use pnpm-only specifiers (`catalog:`, `workspace:`) that npm rejects even with `--omit=dev`. Where the versions come from:
+    - the package's own `package-lock.json`, if it has one: `npm ci` in the package;
+    - else the root's `pnpm-lock.yaml` (lockfile 9.x, pnpm 9 and later): pi-lockfile takes the package's part of it, its runtime dependencies and theirs with exact versions and checksums, writes that as a `package-lock.json` and runs `npm ci`, so the install matches the audited commit's lockfile and npm rejects any tarball whose checksum differs. pnpm itself is not run, because it reads settings and hooks from the repository. Resolved peers are left out, as with npm's `--legacy-peer-deps`. If the lockfile cannot be reproduced this way, the install fails rather than float: the package's entry is out of date with its `package.json`, or a runtime dependency is a sibling (`workspace:`), a local path, a git repository or a tarball URL, or is patched by pnpm (`patchedDependencies`). This needs `npmCommand` to be npm;
+    - else nothing: npm resolves the newest versions the ranges allow, so transitive versions are not pinned.
 - `allowBuilds` on any `path` entry applies to the install of that entry's worktree, i.e. to every entry of the repository pinned at the same commit.
 - Disk: each pinned commit is a full checkout with its own `node_modules`, much as installing each package from npm would be.
 
@@ -125,7 +128,7 @@ pi loads a project's `.pi/settings.json` packages and `.pi/extensions` only afte
 - **First load after a revocation.** pi resolves and imports packages before any extension runs, so a package revoked since the last start still loads once. The sync removes it immediately, and it is gone after `/lockfile reload`. A launch shim that runs `cli.ts sync` before pi starts would close this gap; it is not shipped yet.
 - **Lockfiles are not signed.** Trust rests on HTTPS and on who can write to wherever a lockfile is hosted.
 - **pi's own commands still work.** `pi install` or `pi update` can add or move packages between syncs (with scripts blocked by `guardNativeInstalls`). The next sync undoes it.
-- **Transitive dependencies are not pinned** unless the package ships a `package-lock.json` (or, for a `path` entry, its npm workspace root does), in which case `npm ci` installs exactly that.
+- **Transitive dependencies are not pinned** unless the package ships a `package-lock.json` (or, for a `path` entry, its npm workspace root does, or its pnpm monorepo has a `pnpm-lock.yaml`), in which case `npm ci` installs exactly that.
 - **Soft peers across commits.** Siblings are linked from the package's own worktree. If package `a` lists sibling `b` only as a peer dependency and `b` is pinned at a different commit, `a` cannot import `b`: `b` is in another worktree. Pin both at the same commit when that matters.
 - **Code outside a `path`.** pi loads only the package directory, but its code can still import files elsewhere in the repository by relative path. Those files are at the pinned commit like everything else; an audit has to cover them.
 - `allowBuilds` works with npm and pnpm, not bun. With `npmCommand` set to something other than npm or pnpm, `guardNativeInstalls` only warns.
@@ -135,6 +138,7 @@ pi loads a project's `.pi/settings.json` packages and `.pi/extensions` only afte
 ```sh
 npm install --ignore-scripts
 npm run check   # tsc + node:test (unit tests, plus end-to-end syncs against local git repos)
+PI_LOCKFILE_NETWORK_TESTS=1 npm test   # also: npm ci from a converted pnpm-lock.yaml, and a pnpm import round trip (needs the registry, and pnpm)
 ```
 
 TypeScript is limited to erasable syntax, so pi loads `src/extension.ts` directly and Node runs the tests and CLI without a build step.

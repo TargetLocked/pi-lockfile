@@ -1,0 +1,5 @@
+packages:
+  - "packages/*"
+catalog:
+  typescript: ^5.9.0
+  ms: ^2.1.3
