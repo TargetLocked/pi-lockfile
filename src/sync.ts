@@ -29,7 +29,7 @@ import {
 	resolveNpmCommand,
 	uninstallNpmPackage,
 } from "./deps.ts";
-import { addWorktree, commonDirOf, ensureBareRepo, ensureCommit, freshCheckout, headOf, isDirty, moveWorktree, originOf, pruneWorktrees, remoteTip } from "./git.ts";
+import { addWorktree, commonDirOf, ensureBareRepo, ensureCommit, freshCheckout, headOf, isDirty, originOf, pruneWorktrees, remoteTip, replaceWorktree } from "./git.ts";
 import { entryKeyOf, type LockfileEntry, mergeLockfiles, toSettingsEntry } from "./lockfile.ts";
 import {
 	planNpmCommand,
@@ -389,8 +389,7 @@ async function ensureWorktree(
 		await ensureCommit(bare, url, commit);
 		await addWorktree(bare, staging, commit);
 		const built = await install(staging);
-		rmSync(dir, { recursive: true, force: true });
-		await moveWorktree(bare, staging, dir);
+		await replaceWorktree(bare, staging, dir);
 		await pruneWorktrees(bare);
 		return { ...base, status: "updated", commit, built };
 	} catch (err) {
